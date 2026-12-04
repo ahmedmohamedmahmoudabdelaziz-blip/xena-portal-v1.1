@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.11.3 health-visibility-wait90 2026-12-05"
+XENA_BUILD = "v34.11.4 stuck-guard-1200-nowait 2026-12-05"
 PROMPT_VERSION = "v34.3.0"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -3413,40 +3413,19 @@ def get_requests_table_snapshot(from_dt=None):
             threading.Thread(target=_background_sync_requests_table, daemon=True).start()
             return r_items, r_keys, cached.get("fetch_complete", True), cached.get("stop_reason", ""), True
 
-    # v34.11.2 (2026-12-05, Ahmed's "slow / sometimes empty / sometimes wrong
-    # numbers" report): reaching this point means every persistent tier is cold
-    # AND (on Render) the boot-started bg sync is usually mid-first-fill. The
-    # old code jumped straight to the 20s live lane here -- that returns ~1000
-    # newest rows out of ~22k, which renders as slow AND half-empty analytics
-    # (his logs: analytics_complete rows=1000 duration_ms=27648 / 40974). Give
-    # the in-flight sync a bounded window to land instead; on timeout or sync
-    # failure we fall through to the old lane, so it's never worse. Render-only:
-    # on Vercel a multi-minute hold would die to the function timeout, so the
-    # wait is skipped there and the lane behaves exactly like before.
-    if RUNNING_ON_RENDER:
-        # v34.11.3: default lowered 180 -> 90s. His Render runs gunicorn
-        # --timeout 120: holding a request longer than that risks the worker
-        # being recycled underneath it, and a 3-min spinner is indistinguishable
-        # from "frozen" anyway. 90s still catches the common case (sync almost
-        # done) and falls through to the 20s lane otherwise.
-        _ff_wait = float(os.environ.get("GET_SNAPSHOT_FIRST_FILL_WAIT_SECONDS", "90"))
-        _ff_deadline = time.time() + max(0.0, _ff_wait)
-        while _ff_wait > 0 and time.time() < _ff_deadline:
-            with _bg_sync_lock:
-                _w_items    = _bg_sync["requests_items"]
-                _w_keys     = _bg_sync["requests_keys"]
-                _w_upd      = _bg_sync["updated_at"]
-                _w_complete = _bg_sync["fetch_complete"]
-                _w_reason   = _bg_sync["stop_reason"]
-                _w_syncing  = _bg_sync["syncing"]
-            if _w_items and (time.time() - _w_upd) < BACKGROUND_SYNC_MAX_AGE:
-                return _w_items, _w_keys, _w_complete, _w_reason, True
-            # Break only when the sync is genuinely not running AND has run at
-            # least once; updated_at==0 right after a (lazy or boot) start is
-            # the pre-first-fetch window, where waiting is exactly the point.
-            if not _w_syncing and _w_upd:
-                break
-            time.sleep(2)
+    # v34.11.4 (2026-12-05): the v34.11.2/3 first-fill *wait* is removed. On his
+    # 2-thread free instance, holding a request up to 90s while the 22k-row fill
+    # is running starves the other worker thread (2 concurrent views => the box
+    # looks frozen -- his "still took so much time"). And it never bridged a
+    # ~10min fill anyway: it timed out at 90s and served the same 1000-row
+    # partial, just 90s slower. The real fixes are (a) the Render-aware
+    # _SYNC_STUCK_SECONDS below (stops a healthy long fill being misread as
+    # "stuck" so a second concurrent 22k-row fetch can't stack -> OOM/restart),
+    # and (b) the GitHub snapshot tier once XENA_DATA_TOKEN is valid (loads the
+    # ready snapshot in ~1s, so no 22k-row re-fetch happens at all). Behaviour
+    # now matches Vercel: cold tiers answer instantly (fast partial + honest
+    # "incomplete" toast during the fill); once the background fill lands,
+    # analytics is full + fast.
 
     # BUG FIX ("Server timeout: Data too large or loading"): this is the true cold path
     # (no warm in-process cache, no fresh Redis snapshot) -- give it a hard time budget
@@ -3473,7 +3452,18 @@ def get_requests_table_snapshot(from_dt=None):
     return live_items, live_keys, live_complete, live_reason, False
 
 REDIS_KEY_POINTS_SNAPSHOT = "xena:snapshot:points_table"
-_SYNC_STUCK_SECONDS = 300  # v26c: a sync "in progress" longer than this is a frozen leftover, not a live fetch
+# v34.11.4 (2026-12-05): Render-aware stuck guard. The 300s value was tuned for
+# Vercel, where a sync still "running" past 300s is a frozen leftover from a
+# killed function. But on Render a healthy 22k-row first-fill legitimately runs
+# up to REQUESTS_SYNC_FETCH_BUDGET_SECONDS (600s). At the 300s mark the guard
+# lapsed mid-fill, so kick_table_resync()/webhook re-entries stacked a SECOND
+# concurrent full-table fetch on top of the first -> memory/CPU spike on the
+# 512MB free instance -> OOM kill -> restart -> re-fill -> 300s -> stack ->
+# crash loop (live-observed: instance hard-down ~428s after boot, right past
+# the 300s mark). On a long-running host a truly dead worker means a full
+# process restart (syncing resets to False), so a large guard is safe there;
+# keep 300s on Vercel where functions are short-lived.
+_SYNC_STUCK_SECONDS = 1200 if RUNNING_ON_RENDER else 300
 _bg_points_sync = {"items": [], "updated_at": 0, "fetch_complete": True, "stop_reason": "", "syncing": False, "syncing_since": 0.0}
 _bg_points_lock = threading.Lock()
 _bg_points_thread_started = False
