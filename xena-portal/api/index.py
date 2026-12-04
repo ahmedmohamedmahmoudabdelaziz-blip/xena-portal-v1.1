@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.11.2 render-detect-bootwarm 2026-12-05"
+XENA_BUILD = "v34.11.3 health-visibility-wait90 2026-12-05"
 PROMPT_VERSION = "v34.3.0"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -3424,7 +3424,12 @@ def get_requests_table_snapshot(from_dt=None):
     # on Vercel a multi-minute hold would die to the function timeout, so the
     # wait is skipped there and the lane behaves exactly like before.
     if RUNNING_ON_RENDER:
-        _ff_wait = float(os.environ.get("GET_SNAPSHOT_FIRST_FILL_WAIT_SECONDS", "180"))
+        # v34.11.3: default lowered 180 -> 90s. His Render runs gunicorn
+        # --timeout 120: holding a request longer than that risks the worker
+        # being recycled underneath it, and a 3-min spinner is indistinguishable
+        # from "frozen" anyway. 90s still catches the common case (sync almost
+        # done) and falls through to the 20s lane otherwise.
+        _ff_wait = float(os.environ.get("GET_SNAPSHOT_FIRST_FILL_WAIT_SECONDS", "90"))
         _ff_deadline = time.time() + max(0.0, _ff_wait)
         while _ff_wait > 0 and time.time() < _ff_deadline:
             with _bg_sync_lock:
@@ -11270,12 +11275,16 @@ def health():
             "record_count": len(_bg_sync["requests_items"]),
             "age_seconds": (time.time() - _bg_sync["updated_at"]) if _bg_sync["updated_at"] else None,
             "syncing": _bg_sync["syncing"],
+            # v34.11.3: how long the CURRENT fetch has been running -- so a
+            # stuck sync is visible from outside without log access.
+            "syncing_seconds": (time.time() - _bg_sync["syncing_since"]) if (_bg_sync["syncing"] and _bg_sync.get("syncing_since")) else None,
         }
     with _bg_points_lock:
         pts_bg_info = {
             "record_count": len(_bg_points_sync["items"]),
             "age_seconds": (time.time() - _bg_points_sync["updated_at"]) if _bg_points_sync["updated_at"] else None,
             "syncing": _bg_points_sync["syncing"],
+            "syncing_seconds": (time.time() - _bg_points_sync["syncing_since"]) if (_bg_points_sync["syncing"] and _bg_points_sync.get("syncing_since")) else None,
         }
     # v26d: live cross-border probe -- one real authenticated Feishu GET,
     # timed, so "is the Vercel->CN link slow right now?" is a number, not a
