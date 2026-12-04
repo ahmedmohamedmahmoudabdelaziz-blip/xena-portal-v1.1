@@ -31,13 +31,14 @@ MOCK_MODE = not bool(APP_ID and APP_SECRET)
 # matches what a session logged in under, so nobody keeps running against a
 # deploy the server has already moved past.
 APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL_DEPLOYMENT_ID")
+               or os.environ.get("RENDER_GIT_COMMIT")
                or f"local-{int(time.time())}")
 
 # Human-readable build tag -- bumped every shipped phase so anyone can verify in
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.10.1 bd-dup-fulltext+nbdh-gate 2026-11-26"
+XENA_BUILD = "v34.11.0 render-oom-fix 2026-12-04"
 PROMPT_VERSION = "v34.3.0"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -2587,7 +2588,7 @@ def generate_executive_insights(stats, cmp_stats=None):
 
     return insights
 
-def fetch_feishu_records(table_id, from_dt=None, max_seconds=None):
+def fetch_feishu_records(table_id, from_dt=None, max_seconds=None, max_records=None, strip_fields=None):
     if MOCK_MODE:
         items = MockFeishuDB.generate_requests(300)
         keys = set(items[0]["fields"].keys()) if items else set()
@@ -2645,6 +2646,17 @@ def fetch_feishu_records(table_id, from_dt=None, max_seconds=None):
                     seen_ids.add(rid)
                     all_items.append(item)
                     master_keys.update(item.get("fields", {}).keys())
+                    # v34.11: drop the fat unused columns per item, right as the
+                    # page lands -- the accumulated list (the thing that lives in
+                    # memory for the whole sync) stays lean instead of peaking at
+                    # full table size and only shrinking after the fetch.
+                    # master_keys is computed BEFORE the strip on purpose: it
+                    # feeds UI field lists and should reflect the real schema.
+                    if strip_fields:
+                        _flds = item.get("fields")
+                        if _flds:
+                            for _sf in strip_fields:
+                                _flds.pop(_sf, None)
                     raw_date = get_field_local(item.get("fields", {}), "Submitted on Copy", "Submitted on", "Created Time", "Date")
                     record_dt = parse_feishu_date(raw_date)
                     if record_dt:
@@ -2658,6 +2670,12 @@ def fetch_feishu_records(table_id, from_dt=None, max_seconds=None):
 
             if consecutive_old_pages >= 3:
                 stop_reason = "Safely reached pages with all older records."
+                break
+
+            # v34.11: hard row cap (see REQUESTS_SYNC_MAX_RECORDS) -- same honest
+            # partial-snapshot contract as the time budget above.
+            if max_records and len(all_items) >= max_records:
+                fetch_complete, stop_reason = False, f"Stopped early: record cap {max_records} reached (newest records only)."
                 break
 
             # v26f: brief pause between pages -- the syncs walk thousands of
@@ -2753,7 +2771,7 @@ def fetch_requests_sharded(from_dt=None, to_dt=None, field_names=REQUESTS_ANALYT
         keys = set(items[0]["fields"].keys()) if items else set()
         return items, keys, True, ""
 
-    items, keys, fetch_complete, stop_reason = fetch_feishu_records(REQUESTS_TABLE_ID, from_dt=from_dt, max_seconds=max_seconds)
+    items, keys, fetch_complete, stop_reason = fetch_feishu_records(REQUESTS_TABLE_ID, from_dt=from_dt, max_seconds=max_seconds, strip_fields=SNAPSHOT_STRIP)
 
     filtered_items = []
     for item in items:
@@ -3213,8 +3231,14 @@ def run_analytics(all_items, from_dt, to_dt, region_filter, acm_filter, type_fil
 # ════════════════════════════════════════════════════════════════════
 # BACKGROUND SNAPSHOT MANAGER
 # ════════════════════════════════════════════════════════════════════
-BACKGROUND_SYNC_INTERVAL = 180   
-BACKGROUND_SYNC_MAX_AGE  = 600   
+# v34.11 (Render 512MB OOM fix): interval 180s -> 900s. On Vercel each sync ran in a
+# short-lived function instance; on Render ONE process lives 24/7 and was rebuilding
+# the full ~28MB requests snapshot every 3 minutes -- the constant churn (old + new
+# copy alive together) is what kept tripping the 512MB limit and getting the instance
+# killed mid-request (the "Unexpected token" / HTTP 502 storm). MAX_AGE tracks the
+# interval so a fresh snapshot never reads as "stale" mid-cycle. Both env-tunable.
+BACKGROUND_SYNC_INTERVAL = int(os.environ.get("BACKGROUND_SYNC_INTERVAL", "900"))
+BACKGROUND_SYNC_MAX_AGE  = int(os.environ.get("BACKGROUND_SYNC_MAX_AGE", str(BACKGROUND_SYNC_INTERVAL + 300)))
 
 _bg_sync = {
     "requests_items": [], "requests_keys": set(),
@@ -3228,6 +3252,63 @@ _bg_thread_lock = threading.Lock()
 REDIS_KEY_REQUESTS_SNAPSHOT = "xena:snapshot:requests_table"
 
 BACKGROUND_SYNC_FETCH_BUDGET_SECONDS = 50
+
+# v34.11: the Grand Table snapshot had grown past ~28MB of JSON (~100MB+ as
+# parsed Python objects). On Render's 512MB free tier, refetching it every 3
+# minutes (old copy + new copy + Flask baseline coexisting) is what kept
+# killing the instance with Out-of-Memory -- every 502 / "Unexpected token" /
+# frozen site traces back to that. Field-size sampling (200 records, 2026-12-04)
+# showed ~75-80% of the bytes live in ~24 fat columns that NO snapshot consumer
+# ever reads (giant lookup blobs, bot log text, attachments, free text). So the
+# snapshot keeps EVERY ROW -- all-time analytics, agency list, compare, target
+# math, audition metrics all stay 100% complete -- and drops only those fat
+# columns (ticket workspace + /api/query + audit re-fetch their fields live, so
+# they are unaffected). REQUESTS_SYNC_MAX_RECORDS stays as an env escape hatch
+# (0 = no cap = all rows, the default Ahmed asked for).
+REQUESTS_SYNC_MAX_RECORDS = int(os.environ.get("REQUESTS_SYNC_MAX_RECORDS", "0"))
+
+# Verified 2026-12-04 against every get_requests_table_snapshot() consumer
+# (/api/analytics, /api/compare, /api/agency-list, agency-info, agency-target
+# formula + table, audition telemetry/handoff/analytics): none of them reads
+# any of these columns. MUST-KEEP fat columns: "Assigned Member", "Formula",
+# "Latest Usage Tracker" (all three ARE read by consumers).
+REQUESTS_SNAPSHOT_STRIP_FIELDS = frozenset({
+    # giant lookup / bot-log blobs (BD Nickname2 alone was ~35% of all bytes)
+    "BD Nickname2", "BD Nickname1",
+    "time of the requests", "Bot Message", "Bot Title", "Bot Color",
+    "Webhook Lookup", "Record ID Text", "raw_text", "Cleaned User ID",
+    # person / group stamps no snapshot consumer reads
+    "Respondents", "Done by", "Mention this Group", "Mentioned Group",
+    # attachments (the ticket workspace re-fetches its single record live)
+    "Transaction Receipt", "Evidence Screen", "Evidence Screen 2",
+    "NID & Otherapp Screen", "New and old onwer National IDS (Both NID)",
+    # long free text / computed columns (read live via /api/query + audit paths)
+    "Ticket Details", "Audition note", "Audition Note",
+    "Duplicated Check", "BD Duplicated Check",
+    "Last Modified Date",
+})
+
+# v34.11: the requests sync must be able to walk the WHOLE table now that rows
+# are never capped -- 45+ pages at ~2s each needs more than the old 50s budget
+# (a Vercel-era constraint; on Render the daemon thread outlives the request
+# that spawned it, so a longer budget is safe).
+REQUESTS_SYNC_FETCH_BUDGET_SECONDS = int(os.environ.get("REQUESTS_SYNC_FETCH_BUDGET_SECONDS", "240"))
+
+# v34.11: WHERE the strip applies (Ahmed's call, 2026-12-05): the columns stay
+# in the code forever -- the strip is a RUNTIME switch, not a code removal.
+# Auto mode: ON on Render (512MB RAM, needs it), OFF on Vercel (ephemeral
+# functions, full-fat snapshot exactly like before -- nothing to revert when
+# moving back). Manual override via env REQUESTS_SNAPSHOT_STRIP=1/0 either way.
+_strip_env = os.environ.get("REQUESTS_SNAPSHOT_STRIP", "").strip().lower()
+if _strip_env in ("1", "true", "yes", "on"):
+    REQUESTS_SNAPSHOT_STRIP_ENABLED = True
+elif _strip_env in ("0", "false", "no", "off"):
+    REQUESTS_SNAPSHOT_STRIP_ENABLED = False
+else:
+    REQUESTS_SNAPSHOT_STRIP_ENABLED = bool(os.environ.get("RENDER"))
+
+# Passed to fetch_feishu_records(strip_fields=...); None = keep everything.
+SNAPSHOT_STRIP = REQUESTS_SNAPSHOT_STRIP_FIELDS if REQUESTS_SNAPSHOT_STRIP_ENABLED else None
 
 def _background_sync_requests_table():
     with _bg_sync_lock:
@@ -3248,7 +3329,7 @@ def _background_sync_requests_table():
         # path. Bounding this means the cron job reliably finishes and writes a
         # (possibly partial, newest-first) snapshot every cycle instead of sometimes
         # writing nothing at all.
-        items, keys, complete, reason = fetch_feishu_records(REQUESTS_TABLE_ID, max_seconds=BACKGROUND_SYNC_FETCH_BUDGET_SECONDS)
+        items, keys, complete, reason = fetch_feishu_records(REQUESTS_TABLE_ID, max_seconds=REQUESTS_SYNC_FETCH_BUDGET_SECONDS, max_records=REQUESTS_SYNC_MAX_RECORDS or None, strip_fields=SNAPSHOT_STRIP)
         now = time.time()
         with _bg_sync_lock:
             _bg_sync["requests_items"]  = items
@@ -3359,7 +3440,12 @@ def _background_sync_points_table():
         _bg_points_sync["syncing"] = True
         _bg_points_sync["syncing_since"] = time.time()
     try:
-        items, _keys, complete, reason = fetch_feishu_records(POINTS_TABLE_ID)
+        # v34.11: this call previously had NO bound at all (no max_seconds, no row
+        # cap) -- the one fully unbounded fetch left in the app. The points table is
+        # small (~4.6MB) so 2x the standard budget is generous, but a hung Feishu
+        # page walk can no longer pin the sync thread (and its memory) forever.
+        # No row cap: partial agency lists would break wallet lookups.
+        items, _keys, complete, reason = fetch_feishu_records(POINTS_TABLE_ID, max_seconds=BACKGROUND_SYNC_FETCH_BUDGET_SECONDS * 2)
         now = time.time()
         with _bg_points_lock:
             _bg_points_sync["items"]          = items
