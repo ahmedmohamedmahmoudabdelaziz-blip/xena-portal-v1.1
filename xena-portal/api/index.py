@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.11.1 sync-budget-600 2026-12-05"
+XENA_BUILD = "v34.11.2 render-detect-bootwarm 2026-12-05"
 PROMPT_VERSION = "v34.3.0"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -3302,13 +3302,27 @@ REQUESTS_SYNC_FETCH_BUDGET_SECONDS = int(os.environ.get("REQUESTS_SYNC_FETCH_BUD
 # Auto mode: ON on Render (512MB RAM, needs it), OFF on Vercel (ephemeral
 # functions, full-fat snapshot exactly like before -- nothing to revert when
 # moving back). Manual override via env REQUESTS_SNAPSHOT_STRIP=1/0 either way.
+#
+# v34.11.2 (2026-12-05): live evidence that the old auto-switch NEVER fired on
+# Render -- the running v34.11.0 service wrote a 21.4 MB payload to
+# xena:snapshot:requests_table (Redis refused it: >900 KB guard) because
+# os.environ["RENDER"] alone is NOT a reliable signal on his Render service.
+# Accept any of Render's injected env vars instead, plus the manually-set
+# SELF_BASE_URL pointing at onrender.com as a last-resort signal.
+_RENDER_SIGNAL_KEYS = (
+    "RENDER", "RENDER_SERVICE_ID", "RENDER_SERVICE_NAME", "RENDER_INSTANCE_ID",
+    "RENDER_EXTERNAL_URL", "RENDER_GIT_COMMIT", "RENDER_GIT_BRANCH",
+)
+RUNNING_ON_RENDER = any(os.environ.get(_k) for _k in _RENDER_SIGNAL_KEYS) or \
+    "onrender.com" in (os.environ.get("SELF_BASE_URL", "") or "").lower()
+
 _strip_env = os.environ.get("REQUESTS_SNAPSHOT_STRIP", "").strip().lower()
 if _strip_env in ("1", "true", "yes", "on"):
     REQUESTS_SNAPSHOT_STRIP_ENABLED = True
 elif _strip_env in ("0", "false", "no", "off"):
     REQUESTS_SNAPSHOT_STRIP_ENABLED = False
 else:
-    REQUESTS_SNAPSHOT_STRIP_ENABLED = bool(os.environ.get("RENDER"))
+    REQUESTS_SNAPSHOT_STRIP_ENABLED = RUNNING_ON_RENDER
 
 # Passed to fetch_feishu_records(strip_fields=...); None = keep everything.
 SNAPSHOT_STRIP = REQUESTS_SNAPSHOT_STRIP_FIELDS if REQUESTS_SNAPSHOT_STRIP_ENABLED else None
@@ -3398,6 +3412,36 @@ def get_requests_table_snapshot(from_dt=None):
                 _bg_sync["stop_reason"]    = cached.get("stop_reason", "")
             threading.Thread(target=_background_sync_requests_table, daemon=True).start()
             return r_items, r_keys, cached.get("fetch_complete", True), cached.get("stop_reason", ""), True
+
+    # v34.11.2 (2026-12-05, Ahmed's "slow / sometimes empty / sometimes wrong
+    # numbers" report): reaching this point means every persistent tier is cold
+    # AND (on Render) the boot-started bg sync is usually mid-first-fill. The
+    # old code jumped straight to the 20s live lane here -- that returns ~1000
+    # newest rows out of ~22k, which renders as slow AND half-empty analytics
+    # (his logs: analytics_complete rows=1000 duration_ms=27648 / 40974). Give
+    # the in-flight sync a bounded window to land instead; on timeout or sync
+    # failure we fall through to the old lane, so it's never worse. Render-only:
+    # on Vercel a multi-minute hold would die to the function timeout, so the
+    # wait is skipped there and the lane behaves exactly like before.
+    if RUNNING_ON_RENDER:
+        _ff_wait = float(os.environ.get("GET_SNAPSHOT_FIRST_FILL_WAIT_SECONDS", "180"))
+        _ff_deadline = time.time() + max(0.0, _ff_wait)
+        while _ff_wait > 0 and time.time() < _ff_deadline:
+            with _bg_sync_lock:
+                _w_items    = _bg_sync["requests_items"]
+                _w_keys     = _bg_sync["requests_keys"]
+                _w_upd      = _bg_sync["updated_at"]
+                _w_complete = _bg_sync["fetch_complete"]
+                _w_reason   = _bg_sync["stop_reason"]
+                _w_syncing  = _bg_sync["syncing"]
+            if _w_items and (time.time() - _w_upd) < BACKGROUND_SYNC_MAX_AGE:
+                return _w_items, _w_keys, _w_complete, _w_reason, True
+            # Break only when the sync is genuinely not running AND has run at
+            # least once; updated_at==0 right after a (lazy or boot) start is
+            # the pre-first-fetch window, where waiting is exactly the point.
+            if not _w_syncing and _w_upd:
+                break
+            time.sleep(2)
 
     # BUG FIX ("Server timeout: Data too large or loading"): this is the true cold path
     # (no warm in-process cache, no fresh Redis snapshot) -- give it a hard time budget
@@ -3781,7 +3825,12 @@ def app_version():
     detect a new deploy shipping mid-session and force a fresh login rather
     than keep running stale code (or, worse, against server logic that's
     already changed)."""
-    return jsonify({"version": APP_VERSION, "build": XENA_BUILD})
+    return jsonify({"version": APP_VERSION, "build": XENA_BUILD,
+                    # v34.11.2: live fingerprint of the two Render switches so a
+                    # deploy can be verified from one unauthenticated curl
+                    # (strip must be true + render must be true on Render).
+                    "strip": bool(REQUESTS_SNAPSHOT_STRIP_ENABLED),
+                    "render": bool(RUNNING_ON_RENDER)})
 
 @app.route('/api/auth/check-session', methods=['GET'])
 def check_session():
@@ -20349,6 +20398,26 @@ def aily_chat_stream_route():
     return Response(_gen(), mimetype="text/event-stream",
                     headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
+
+# v34.11.2 (2026-12-05): on long-running hosts start the snapshot warmers at
+# BOOT instead of waiting for the first snapshot-reading request. Evidence
+# (Ahmed's Render logs, 2026-12-04 20:53 UTC): after a cold start, the bg sync
+# only started lazily mid-request and needs ~10 min for the full ~22k-row
+# table, so that first request fell to the 20s live lane (rows=1000,
+# duration_ms=27648). His keep-alive cron only pings / and /api/health --
+# neither reads the snapshot -- so without this the cache stayed cold until a
+# human request arrived and paid the partial-data price. No-op on Vercel
+# (RUNNING_ON_RENDER False there, and a daemon thread would not survive the
+# function anyway) unless XENA_BOOT_SYNC=1 is set explicitly.
+if RUNNING_ON_RENDER or os.environ.get("XENA_BOOT_SYNC", "").strip().lower() in ("1", "true", "yes", "on"):
+    try:
+        ensure_background_sync_started()
+    except Exception:
+        pass
+    try:
+        ensure_points_sync_started()
+    except Exception:
+        pass
 
 if __name__ == '__main__':
     app.run(debug=False, host='0.0.0.0', port=int(os.environ.get('PORT', 5000)))
