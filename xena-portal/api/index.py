@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.11.0 render-oom-fix 2026-12-04"
+XENA_BUILD = "v34.11.1 sync-budget-600 2026-12-05"
 PROMPT_VERSION = "v34.3.0"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -3292,7 +3292,10 @@ REQUESTS_SNAPSHOT_STRIP_FIELDS = frozenset({
 # are never capped -- 45+ pages at ~2s each needs more than the old 50s budget
 # (a Vercel-era constraint; on Render the daemon thread outlives the request
 # that spawned it, so a longer budget is safe).
-REQUESTS_SYNC_FETCH_BUDGET_SECONDS = int(os.environ.get("REQUESTS_SYNC_FETCH_BUDGET_SECONDS", "240"))
+# v34.11.1 (2026-12-05): first live run stopped at 13,000/22,252 rows -- the
+# 240s budget was too small for Render<->Feishu latency (~9s/page that night).
+# 600s still fits comfortably inside the 900s sync interval.
+REQUESTS_SYNC_FETCH_BUDGET_SECONDS = int(os.environ.get("REQUESTS_SYNC_FETCH_BUDGET_SECONDS", "600"))
 
 # v34.11: WHERE the strip applies (Ahmed's call, 2026-12-05): the columns stay
 # in the code forever -- the strip is a RUNTIME switch, not a code removal.
