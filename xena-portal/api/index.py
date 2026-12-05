@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.11.4 stuck-guard-1200-nowait 2026-12-05"
+XENA_BUILD = "v34.11.5 render-boot-hydrate-light 2026-12-05"
 PROMPT_VERSION = "v34.3.0"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -1124,6 +1124,10 @@ def _redis_buildsnap(filename):
 # snapshot fallback below (zero-downtime cutover): fresher of the two wins.
 XENA_DATA_REPO = os.environ.get("XENA_DATA_REPO", "").strip()      # "owner/xena-data"
 XENA_DATA_TOKEN = os.environ.get("XENA_DATA_TOKEN", "").strip()    # read-only PAT scoped to that repo
+# v34.11.5: Ahmed confirmed the token on Render but never named the repo env;
+# default to the known data repo when only the token is set (env still wins).
+if not XENA_DATA_REPO and XENA_DATA_TOKEN:
+    XENA_DATA_REPO = "ahmedmohamedmahmoudabdelaziz-blip/xena-data"
 XENA_DATA_BRANCH = os.environ.get("XENA_DATA_BRANCH", "main").strip() or "main"
 _GITHUB_META_TTL = 60                       # meta.json is tiny; re-check at most 1x/min
 _github_meta_cache = {"at": 0.0, "meta": None}
@@ -3335,6 +3339,24 @@ def _background_sync_requests_table():
         _bg_sync["syncing"] = True
         _bg_sync["syncing_since"] = time.time()
     try:
+        # v34.11.5 (Render only): refresh from the READY remote snapshot
+        # (GitHub data-repo tier, rebuilt every 30 min by the Actions workflow)
+        # instead of a full 45-page live walk. The live walk is the box killer:
+        # ~600s of fetch churn + ~300MB of parsed rows on a 512MB instance, at
+        # every boot and every 900s cycle. The remote reload is ~2s and applies
+        # the same field strip. Live fetch stays as the fallback when the tier
+        # is unreachable, and as the ONLY mode on Vercel (RUNNING_ON_RENDER
+        # False there -- unchanged behaviour).
+        if RUNNING_ON_RENDER:
+            try:
+                _t0 = time.time()
+                _data, _gen, _src = _remote_buildsnap("requests.json")
+                if _data:
+                    _store_requests_snapshot(_data, _gen, _src, _t0)
+                    return
+                logger.warn("requests_sync_remote_miss", source=_src)
+            except Exception as _e:
+                logger.warn("requests_sync_remote_error", error=str(_e))
         # BUG FIX: this used to call fetch_feishu_records with no from_dt AND no time
         # budget, which means "walk the entire table's history, every single cycle,
         # with no way to stop early" (the early-stop heuristic only kicks in when
@@ -3366,7 +3388,134 @@ def _background_sync_requests_table():
             _bg_sync["syncing"] = False
             _bg_sync["syncing_since"] = 0.0
 
+# ── v34.11.5: remote-snapshot hydration helpers (Render only) ────────────────
+def _store_requests_snapshot(data, generated_at, source, t0):
+    """Hydrate the in-process requests snapshot from a ready remote snapshot
+    (GitHub/Redis buildsnap). Applies the Render field strip, keeps ONE
+    canonical copy (the raw download cache is dropped right after), and stamps
+    freshness at load time so the 900s reload cycle governs staleness (the
+    workflow's own generated_at is up to 30 min old and would read stale
+    against BACKGROUND_SYNC_MAX_AGE)."""
+    items = list(data) if isinstance(data, list) else []
+    if SNAPSHOT_STRIP:
+        for _it in items:
+            _f = _it.get("fields")
+            if _f:
+                for _sf in SNAPSHOT_STRIP:
+                    _f.pop(_sf, None)
+    keys = set()
+    for _it in items:
+        keys.update((_it.get("fields") or {}).keys())
+    now = time.time()
+    with _bg_sync_lock:
+        _bg_sync["requests_items"]  = items
+        _bg_sync["requests_keys"]   = keys
+        _bg_sync["updated_at"]      = now
+        _bg_sync["fetch_complete"]  = True
+        _bg_sync["stop_reason"]     = f"remote snapshot ({source})"
+    # The buildsnap cache holds the full UNSTRIPPED copy (~150-250MB parsed) --
+    # drop it; each 900s cycle re-downloads a ~2.3MB gzip, GitHub is unmetered.
+    try:
+        _github_data_cache.pop("requests.json", None)
+    except Exception:
+        pass
+    logger.info("requests_snapshot_loaded", source=source, rows=len(items),
+                strip=bool(SNAPSHOT_STRIP), seconds=round(time.time() - t0, 1))
+
+def _store_points_snapshot(data, generated_at, source, t0):
+    items = list(data) if isinstance(data, list) else []
+    now = time.time()
+    with _bg_points_lock:
+        _bg_points_sync["items"]          = items
+        _bg_points_sync["updated_at"]     = now
+        _bg_points_sync["fetch_complete"] = True
+        _bg_points_sync["stop_reason"]    = f"remote snapshot ({source})"
+    try:
+        _github_data_cache.pop("points.json", None)
+    except Exception:
+        pass
+    try:
+        if items:
+            _wallet_map_seed(items)
+    except Exception:
+        pass
+    logger.info("points_snapshot_loaded", source=source, rows=len(items),
+                seconds=round(time.time() - t0, 1))
+
+_BOOT_DEFER_REQUESTS = False
+_BOOT_DEFER_POINTS = False
+
+def _boot_hydrate_from_remote():
+    """Load the ready remote snapshot at boot (~3s) instead of kicking a full
+    22.5k-row live fetch storm at every restart/redeploy/spin-up. Sets a
+    per-table defer flag so each sync loop skips its first immediate run only
+    when its own table actually hydrated."""
+    global _BOOT_DEFER_REQUESTS, _BOOT_DEFER_POINTS
+    try:
+        _t0 = time.time()
+        _data, _gen, _src = _remote_buildsnap("requests.json")
+        if _data:
+            _store_requests_snapshot(_data, _gen, _src, _t0)
+            _BOOT_DEFER_REQUESTS = True
+        else:
+            logger.warn("boot_hydrate_requests_miss", source=_src)
+    except Exception as _e:
+        logger.warn("boot_hydrate_requests_failed", error=str(_e))
+    try:
+        _t0 = time.time()
+        _data, _gen, _src = _remote_buildsnap("points.json")
+        if _data:
+            _store_points_snapshot(_data, _gen, _src, _t0)
+            _BOOT_DEFER_POINTS = True
+        else:
+            logger.warn("boot_hydrate_points_miss", source=_src)
+    except Exception as _e:
+        logger.warn("boot_hydrate_points_failed", error=str(_e))
+
+def _requests_live_topup():
+    """Post-write freshness on Render WITHOUT a full 45-page walk: fetch just
+    the newest page(s) (500 rows / 90s cap, strip applied) and merge into the
+    hydrated snapshot -- brand-new rows prepended, edited rows replaced in
+    place. A writer's own ticket appears in ~1 min instead of waiting for the
+    next 30-min workflow snapshot, with near-zero CPU/RAM churn."""
+    try:
+        items, keys, _complete, _reason = fetch_feishu_records(
+            REQUESTS_TABLE_ID, max_seconds=90, max_records=500,
+            strip_fields=SNAPSHOT_STRIP)
+    except Exception as e:
+        logger.warn("requests_topup_failed", error=str(e))
+        return
+    if not items:
+        return
+    with _bg_sync_lock:
+        existing = _bg_sync.get("requests_items") or []
+        if not existing:
+            # nothing hydrated yet -- the full sync owns the table instead
+            return
+        fetched = {}
+        for it in items:
+            rid = it.get("record_id")
+            if rid:
+                fetched[rid] = it
+        merged = []
+        for it in existing:
+            rid = it.get("record_id")
+            if rid and rid in fetched:
+                merged.append(fetched.pop(rid))
+            else:
+                merged.append(it)
+        new_rows = [it for it in items if it.get("record_id") in fetched]
+        _bg_sync["requests_items"] = new_rows + merged
+        _bg_sync["requests_keys"]  = set(_bg_sync.get("requests_keys") or set()) | set(keys or set())
+        _bg_sync["updated_at"]     = time.time()
+        logger.info("requests_topup", fetched=len(items), new=len(new_rows),
+                    total=len(new_rows) + len(merged))
+
 def _background_sync_loop():
+    # v34.11.5: when the boot hydrate landed, the first cycle is deferred one
+    # full interval -- no immediate re-fetch right after boot.
+    if _BOOT_DEFER_REQUESTS:
+        time.sleep(BACKGROUND_SYNC_INTERVAL)
     while True:
         _background_sync_requests_table()
         time.sleep(BACKGROUND_SYNC_INTERVAL)
@@ -3382,6 +3531,18 @@ GET_SNAPSHOT_COLD_FETCH_BUDGET_SECONDS = 20
 
 
 def get_requests_table_snapshot(from_dt=None):
+    # v34.11.5 (Render only): serve the hydrated in-memory snapshot FIRST. The
+    # old local/GitHub tier below re-downloaded + re-parsed the same ~29MB
+    # snapshot into a SECOND resident copy (_local_json_cache) -- two copies of
+    # the table on a 512MB box is what tripped the OOM kills. One canonical
+    # copy now lives in _bg_sync (boot-hydrated, 900s-reloaded, top-up merged).
+    if RUNNING_ON_RENDER:
+        ensure_background_sync_started()
+        with _bg_sync_lock:
+            _ri, _rk, _ru = _bg_sync["requests_items"], _bg_sync["requests_keys"], _bg_sync["updated_at"]
+            _rc, _rr = _bg_sync["fetch_complete"], _bg_sync["stop_reason"]
+        if _ri and (time.time() - _ru) < BACKGROUND_SYNC_MAX_AGE:
+            return _ri, _rk, _rc, _rr, True
     local_data = load_local_json("requests.json")
     local_age = local_json_age_seconds("requests.json")
     local_is_fresh = local_data and (local_age is None or local_age < LOCAL_SNAPSHOT_MAX_AGE_SECONDS)
@@ -3516,6 +3677,9 @@ def _background_sync_points_table():
             _bg_points_sync["syncing_since"] = 0.0
 
 def _background_sync_points_loop():
+    # v34.11.5: same boot-hydrate deferral as the requests loop.
+    if _BOOT_DEFER_POINTS:
+        time.sleep(BACKGROUND_SYNC_INTERVAL)
     while True:
         _background_sync_points_table()
         time.sleep(BACKGROUND_SYNC_INTERVAL)
@@ -3535,10 +3699,18 @@ def kick_table_resync():
     reach the deployment through the GFW. So every successful portal write
     kicks an immediate background re-sync of BOTH tables: the Live Formula
     chips and the Target Board reflect the new numbers within seconds, still
-    with zero extra Feishu calls on the read path."""
+    with zero extra Feishu calls on the read path.
+    v34.11.5 (Render only): the requests-side kick becomes a LIGHT top-up
+    (newest 500 rows merged into the hydrated snapshot) instead of another
+    full 45-page walk -- on a busy audit session the old full kick kept one
+    600s fetch running almost continuously, which is what wedged the box.
+    Points stays a full sync (small table, ~12 pages, cheap)."""
     try:
         threading.Thread(target=_background_sync_points_table, daemon=True).start()
-        threading.Thread(target=_background_sync_requests_table, daemon=True).start()
+        if RUNNING_ON_RENDER:
+            threading.Thread(target=_requests_live_topup, daemon=True).start()
+        else:
+            threading.Thread(target=_background_sync_requests_table, daemon=True).start()
     except Exception:
         pass
 
@@ -3825,7 +3997,10 @@ def app_version():
                     # deploy can be verified from one unauthenticated curl
                     # (strip must be true + render must be true on Render).
                     "strip": bool(REQUESTS_SNAPSHOT_STRIP_ENABLED),
-                    "render": bool(RUNNING_ON_RENDER)})
+                    "render": bool(RUNNING_ON_RENDER),
+                    # v34.11.5: boot-hydrate + GitHub-tier fingerprints, same curl.
+                    "hydrate": bool(_BOOT_DEFER_REQUESTS),
+                    "github": bool(XENA_DATA_REPO and XENA_DATA_TOKEN)})
 
 @app.route('/api/auth/check-session', methods=['GET'])
 def check_session():
@@ -20408,7 +20583,24 @@ def aily_chat_stream_route():
 # human request arrived and paid the partial-data price. No-op on Vercel
 # (RUNNING_ON_RENDER False there, and a daemon thread would not survive the
 # function anyway) unless XENA_BOOT_SYNC=1 is set explicitly.
+# v34.11.5: log the real switch values at import -- the 37MB unstripped
+# payload in Ahmed's 2026-12-04 23:29 UTC logs contradicts what
+# /api/app-version reported (strip:true), so ground truth goes to the logs
+# now. Then hydrate the in-memory snapshot from the ready remote tier
+# (bounded to 25s so a slow GitHub can never stall the deploy), and only THEN
+# start the sync loops -- which defer their first live run when hydrated.
+logger.info("boot_flags", build=XENA_BUILD,
+            render=bool(RUNNING_ON_RENDER), strip=bool(REQUESTS_SNAPSHOT_STRIP_ENABLED),
+            strip_env=(os.environ.get("REQUESTS_SNAPSHOT_STRIP") or None),
+            signals={_k: bool(os.environ.get(_k)) for _k in _RENDER_SIGNAL_KEYS},
+            github_repo=bool(XENA_DATA_REPO), github_token=bool(XENA_DATA_TOKEN))
 if RUNNING_ON_RENDER or os.environ.get("XENA_BOOT_SYNC", "").strip().lower() in ("1", "true", "yes", "on"):
+    try:
+        _hyd_thread = threading.Thread(target=_boot_hydrate_from_remote, daemon=True)
+        _hyd_thread.start()
+        _hyd_thread.join(timeout=25)
+    except Exception:
+        pass
     try:
         ensure_background_sync_started()
     except Exception:
