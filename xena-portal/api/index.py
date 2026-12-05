@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.11.9 render-warmgate-ttl 2026-12-06"
+XENA_BUILD = "v34.11.10 render-watchdog-gate-first 2026-12-06"
 PROMPT_VERSION = "v34.3.0"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -3479,30 +3479,132 @@ def _memory_stats():
     return stats
 
 
-def _release_memory_to_os():
-    """v34.11.8: after a snapshot swap, return freed pages to the OS.
-    gc.collect() frees memory inside Python, but glibc usually KEEPS the
-    freed pages mapped (RSS stays pinned at the peak), so the next reload
-    peaks higher until the 512MB cgroup OOM-kills the container --
-    malloc_trim(0) hands them back. Wrapped so it is a no-op off glibc
-    (macOS dev boxes, musl, Vercel -- harmless everywhere)."""
+_MEMORY_PRESSURE_FRACTION = 0.75
+
+
+def _freeze_dataset():
+    """v34.11.10: gc.freeze() after every snapshot swap (Render only).
+    Cheap generation-list splice that moves the ~22k-row acyclic JSON dataset
+    out of the collector's view, so any later FULL collection skips ~90% of
+    the heap -- the expensive collect stops being expensive exactly when it
+    runs under memory pressure. Freeze WITHOUT a pre-collect is deliberate
+    (review consensus): parsed JSON rows are acyclic, so the only permanently
+    frozen garbage is the tiny non-dataset cyclic junk alive at the freeze
+    instant -- bounded and negligible."""
+    if not RUNNING_ON_RENDER:
+        return
+    _t = time.time()
     try:
         import gc
-        gc.collect()
-    except Exception:
-        pass
+        gc.freeze()
+        logger.info("gc_freeze_done", seconds=round(time.time() - _t, 3))
+    except Exception as _e:
+        logger.warn("gc_freeze_failed", error=str(_e))
+
+
+def _release_memory_to_os():
+    """v34.11.10: pressure-gated + timed + logged (was: unconditional, silent).
+    Boot/reload sit at ~45-70% of the 512MB cgroup limit, so the full collect
+    + malloc_trim no longer run on the boot path at all -- malloc_trim was the
+    prime suspect for the hydrate thread that never finished (4/4 boots stuck
+    the FULL warm-gate TTL). Every step logs its duration and exceptions are
+    LOGGED (the old bare "except: pass" made a failure here invisible).
+    On hosts with no readable cgroup limit (Vercel) the gate falls through to
+    the legacy always-release behavior."""
     try:
-        import ctypes
-        ctypes.CDLL("libc.so.6").malloc_trim(0)
-    except Exception:
-        pass
+        _mem = _memory_stats()
+        _used = _mem.get("cgroup_used_mb") or _mem.get("rss_mb") or 0.0
+        _lim = _mem.get("cgroup_limit_mb") or 0.0
+        if _lim and _used < _lim * _MEMORY_PRESSURE_FRACTION:
+            logger.info("memory_release_skipped", reason="below_pressure",
+                        used_mb=round(_used, 1), limit_mb=round(_lim, 1))
+            return
+        with _watch_step("memory_release"):
+            import gc
+            _t = time.time()
+            gc.collect()
+            logger.info("memory_release_gc_done",
+                        seconds=round(time.time() - _t, 3))
+            try:
+                import ctypes
+                _t2 = time.time()
+                ctypes.CDLL("libc.so.6").malloc_trim(0)
+                logger.info("memory_release_trim_done",
+                            seconds=round(time.time() - _t2, 3))
+            except Exception as _e:
+                logger.warn("memory_release_trim_failed", error=str(_e))
+    except Exception as _e:
+        logger.warn("memory_release_failed", error=str(_e))
 
 
-# v34.11.8: True from import until the boot hydrate thread finishes (hit or
-# miss). While set, data routes answer 503 + Retry-After (see _warm_gate) so
-# the first seconds after a Render (re)start never hit the slow live lane or
-# serve a partial snapshot. Render-only in effect: the gate also requires
-# RUNNING_ON_RENDER, so this is inert on Vercel.
+# v34.11.10: stall watchdog. The external review caught that
+# faulthandler.dump_traceback_later is a SINGLE process-wide timer -- each
+# arm cancels the previous one, so per-step arming would clobber itself.
+# Instead: one daemon thread watches the _watch_steps registry; any step older
+# than _WATCH_STALL_SECONDS triggers an IMMEDIATE faulthandler.dump_traceback
+# (no timer involved) so the Render log shows the exact file:line of every
+# thread. This is the "prove it, don't guess" instrument for (a) the hydrate
+# thread that parks forever (watchdog fires DURING the stall) and (b) the ~50s
+# whole-process freezes before the health-check SIGTERMs (watchdog fires right
+# after the freeze; the step name + start/done timing logs still identify the
+# culprit step even when the frames are post-stall).
+_WATCH_STALL_SECONDS = 45
+_watch_steps = {}
+_watch_lock = threading.Lock()
+_watch_thread_started = False
+
+
+class _watch_step:
+    """Context manager: register a heavy background step for the watchdog."""
+    def __init__(self, name):
+        self.name = name
+
+    def __enter__(self):
+        if RUNNING_ON_RENDER:
+            with _watch_lock:
+                _watch_steps[self.name] = {"since": time.time(), "dumped": False}
+        return self
+
+    def __exit__(self, *exc):
+        if RUNNING_ON_RENDER:
+            with _watch_lock:
+                _watch_steps.pop(self.name, None)
+        return False
+
+
+def _watchdog_loop():
+    import faulthandler
+    while True:
+        time.sleep(5)
+        try:
+            with _watch_lock:
+                _stalled = [(_n, _d) for _n, _d in _watch_steps.items()
+                            if not _d["dumped"]
+                            and (time.time() - _d["since"]) > _WATCH_STALL_SECONDS]
+            for _n, _d in _stalled:
+                logger.warn("stall_watchdog_dump", step=_n,
+                            seconds=round(time.time() - _d["since"], 1))
+                # defaults to sys.stderr -> gunicorn error log -> Render logs
+                faulthandler.dump_traceback(all_threads=True)
+                with _watch_lock:
+                    if _n in _watch_steps:
+                        _watch_steps[_n]["dumped"] = True
+        except Exception as _e:
+            try:
+                logger.warn("stall_watchdog_error", error=str(_e))
+            except Exception:
+                pass
+
+
+def ensure_watchdog_started():
+    global _watch_thread_started
+    if not RUNNING_ON_RENDER:
+        return
+    with _watch_lock:
+        if not _watch_thread_started:
+            threading.Thread(target=_watchdog_loop, daemon=True).start()
+            _watch_thread_started = True
+
 _BOOT_HYDRATING = False
 _BOOT_HYDRATING_SINCE = 0.0
 # Hard ceiling on the warm window. Live lesson (2026-12-06, first v34.11.8
@@ -3510,8 +3612,12 @@ _BOOT_HYDRATING_SINCE = 0.0
 # minutes (timeout=30 x 3 attempts per file) -- WITHOUT this TTL the gate
 # 503'd every data route the whole time (a self-inflicted outage). 150s is
 # ~10x the healthy hydrate (~3s) and under Render's own restart patience.
-_WARM_GATE_MAX_SECONDS = 150
-
+# v34.11.10: 150 -> 60. With the finally-clear in _boot_hydrate_from_remote
+# this TTL is a pure backstop for a truly stuck hydrate. 60s is ~8x the
+# measured 6-7.5s GitHub hydrate; 30s was rejected -- a slow-network boot
+# could legitimately pass it and false-open the gate into the expensive
+# live-fetch lane, the exact failure mode the gate exists to prevent.
+_WARM_GATE_MAX_SECONDS = 60  # seconds
 _WARM_GATE_EXEMPT = (
     "/api/health", "/api/app-version", "/api/login", "/api/callback",
     "/api/auth/", "/api/webhook/feishu",
@@ -3561,13 +3667,21 @@ def _background_sync_requests_table():
         # False there -- unchanged behaviour).
         if RUNNING_ON_RENDER:
             try:
-                _t0 = time.time()
-                # v34.11.6: streaming strip-parse for the reload (OOM fix).
-                _data, _gen, _src = _remote_buildsnap("requests.json", strip_fields=SNAPSHOT_STRIP)
-                if _data:
-                    _store_requests_snapshot(_data, _gen, _src, _t0)
+                # v34.11.10: a store that landed <120s ago (boot hydrate or
+                # a write top-up) makes this reload a duplicate.
+                _last_store = _bg_sync.get("updated_at") or 0.0
+                if _last_store and (time.time() - _last_store) < 120:
+                    logger.info("requests_sync_skip_fresh",
+                                age_s=round(time.time() - _last_store, 1))
                     return
-                logger.warn("requests_sync_remote_miss", source=_src)
+                with _watch_step("requests_sync_reload"):
+                    _t0 = time.time()
+                    # v34.11.6: streaming strip-parse for the reload (OOM fix).
+                    _data, _gen, _src = _remote_buildsnap("requests.json", strip_fields=SNAPSHOT_STRIP)
+                    if _data:
+                        _store_requests_snapshot(_data, _gen, _src, _t0, caller="sync_cycle")
+                        return
+                    logger.warn("requests_sync_remote_miss", source=_src)
             except Exception as _e:
                 logger.warn("requests_sync_remote_error", error=str(_e))
         # BUG FIX: this used to call fetch_feishu_records with no from_dt AND no time
@@ -3581,7 +3695,8 @@ def _background_sync_requests_table():
         # path. Bounding this means the cron job reliably finishes and writes a
         # (possibly partial, newest-first) snapshot every cycle instead of sometimes
         # writing nothing at all.
-        items, keys, complete, reason = fetch_feishu_records(REQUESTS_TABLE_ID, max_seconds=REQUESTS_SYNC_FETCH_BUDGET_SECONDS, max_records=REQUESTS_SYNC_MAX_RECORDS or None, strip_fields=SNAPSHOT_STRIP)
+        with _watch_step("requests_sync_live_fetch"):
+            items, keys, complete, reason = fetch_feishu_records(REQUESTS_TABLE_ID, max_seconds=REQUESTS_SYNC_FETCH_BUDGET_SECONDS, max_records=REQUESTS_SYNC_MAX_RECORDS or None, strip_fields=SNAPSHOT_STRIP)
         now = time.time()
         with _bg_sync_lock:
             _bg_sync["requests_items"]  = items
@@ -3602,7 +3717,16 @@ def _background_sync_requests_table():
             _bg_sync["syncing_since"] = 0.0
 
 # ── v34.11.5: remote-snapshot hydration helpers (Render only) ────────────────
-def _store_requests_snapshot(data, generated_at, source, t0):
+def _store_requests_snapshot(data, generated_at, source, t0, caller="?"):
+    # v34.11.10: idempotent store -- an identical snapshot (same
+    # generated_at) re-stored <120s later is a duplicate (observed live:
+    # a second full store 0.6s after every boot hydrate; the caller tag
+    # now identifies the source in the logs).
+    if caller != "hydrate" and generated_at is not None:
+        if (_bg_sync.get("snapshot_generated_at") == generated_at
+                and (time.time() - (_bg_sync.get("updated_at") or 0.0)) < 120):
+            logger.info("requests_snapshot_store_skip", caller=caller, reason="duplicate")
+            return
     """Hydrate the in-process requests snapshot from a ready remote snapshot
     (GitHub/Redis buildsnap). Applies the Render field strip, keeps ONE
     canonical copy (the raw download cache is dropped right after), and stamps
@@ -3634,15 +3758,17 @@ def _store_requests_snapshot(data, generated_at, source, t0):
     # download or parse. Popping it here (v34.11.5) is what forced a full
     # ~250MB re-parse every cycle -> the OOM kill loop Ahmed screenshotted.
     # (no code needed -- the entry simply stays in place now)
-    logger.info("requests_snapshot_loaded", source=source, rows=len(items),
+    _bg_sync["snapshot_generated_at"] = generated_at
+    logger.info("requests_snapshot_loaded", source=source, caller=caller, rows=len(items),
                 strip=bool(SNAPSHOT_STRIP), seconds=round(time.time() - t0, 1),
                 mem=_memory_stats())
     # v34.11.8: gc + malloc_trim after the swap -- the just-replaced old
     # snapshot (and the raw ~27.5MB text) is garbage now; without malloc_trim
     # glibc keeps those pages and every reload peaks a bit higher.
+    _freeze_dataset()
     _release_memory_to_os()
 
-def _store_points_snapshot(data, generated_at, source, t0):
+def _store_points_snapshot(data, generated_at, source, t0, caller="?"):
     items = list(data) if isinstance(data, list) else []
     now = time.time()
     with _bg_points_lock:
@@ -3658,43 +3784,48 @@ def _store_points_snapshot(data, generated_at, source, t0):
             _wallet_map_seed(items)
     except Exception:
         pass
-    logger.info("points_snapshot_loaded", source=source, rows=len(items),
+    logger.info("points_snapshot_loaded", source=source, caller=caller, rows=len(items),
                 seconds=round(time.time() - t0, 1), mem=_memory_stats())
     # v34.11.8: gc + malloc_trim after the swap (see _store_requests_snapshot).
+    _freeze_dataset()
     _release_memory_to_os()
 
 _BOOT_DEFER_REQUESTS = False
 _BOOT_DEFER_POINTS = False
 
 def _boot_hydrate_from_remote():
-    """Load the ready remote snapshot at boot (~3s) instead of kicking a full
-    22.5k-row live fetch storm at every restart/redeploy/spin-up. Sets a
-    per-table defer flag so each sync loop skips its first immediate run only
-    when its own table actually hydrated."""
+    """Render-only: fill both snapshots from the freshest remote tier at boot.
+    v34.11.10: the flag clear moved into a finally (was a bare trailing
+    statement the thread never reached on 4/4 boots -- it parked somewhere in
+    the post-store cleanup and the warm gate sat closed for the full TTL every
+    boot). Cleanup is now pressure-gated inside the store helpers, so nothing
+    heavy runs on this path at all in the normal case."""
     global _BOOT_DEFER_REQUESTS, _BOOT_DEFER_POINTS, _BOOT_HYDRATING
     try:
-        _t0 = time.time()
-        # v34.11.6: streaming strip-parse at boot too (same OOM fix).
-        _data, _gen, _src = _remote_buildsnap("requests.json", strip_fields=SNAPSHOT_STRIP)
-        if _data:
-            _store_requests_snapshot(_data, _gen, _src, _t0)
-            _BOOT_DEFER_REQUESTS = True
-        else:
-            logger.warn("boot_hydrate_requests_miss", source=_src)
-    except Exception as _e:
-        logger.warn("boot_hydrate_requests_failed", error=str(_e))
-    try:
-        _t0 = time.time()
-        _data, _gen, _src = _remote_buildsnap("points.json")
-        if _data:
-            _store_points_snapshot(_data, _gen, _src, _t0)
-            _BOOT_DEFER_POINTS = True
-        else:
-            logger.warn("boot_hydrate_points_miss", source=_src)
-    except Exception as _e:
-        logger.warn("boot_hydrate_points_failed", error=str(_e))
-    # v34.11.8: warm-up complete (hydrated or missed) -- open the data routes.
-    _BOOT_HYDRATING = False
+        try:
+            with _watch_step("boot_hydrate_requests"):
+                _t0 = time.time()
+                _data, _gen, _src = _remote_buildsnap("requests.json", strip_fields=SNAPSHOT_STRIP)
+                if _data:
+                    _store_requests_snapshot(_data, _gen, _src, _t0, caller="hydrate")
+                    _BOOT_DEFER_REQUESTS = True
+                else:
+                    logger.warn("boot_hydrate_requests_miss", source=_src)
+        except Exception as _e:
+            logger.warn("boot_hydrate_requests_failed", error=str(_e))
+        try:
+            with _watch_step("boot_hydrate_points"):
+                _t0 = time.time()
+                _data, _gen, _src = _remote_buildsnap("points.json")
+                if _data:
+                    _store_points_snapshot(_data, _gen, _src, _t0, caller="hydrate")
+                    _BOOT_DEFER_POINTS = True
+                else:
+                    logger.warn("boot_hydrate_points_miss", source=_src)
+        except Exception as _e:
+            logger.warn("boot_hydrate_points_failed", error=str(_e))
+    finally:
+        _BOOT_HYDRATING = False
 
 def _requests_live_topup():
     """Post-write freshness on Render WITHOUT a full 45-page walk: fetch just
@@ -3881,7 +4012,8 @@ def _background_sync_points_table():
         # small (~4.6MB) so 2x the standard budget is generous, but a hung Feishu
         # page walk can no longer pin the sync thread (and its memory) forever.
         # No row cap: partial agency lists would break wallet lookups.
-        items, _keys, complete, reason = fetch_feishu_records(POINTS_TABLE_ID, max_seconds=BACKGROUND_SYNC_FETCH_BUDGET_SECONDS * 2)
+        with _watch_step("points_sync_live_fetch"):
+            items, _keys, complete, reason = fetch_feishu_records(POINTS_TABLE_ID, max_seconds=BACKGROUND_SYNC_FETCH_BUDGET_SECONDS * 2)
         now = time.time()
         with _bg_points_lock:
             _bg_points_sync["items"]          = items
@@ -20903,6 +21035,7 @@ if RUNNING_ON_RENDER or os.environ.get("XENA_BOOT_SYNC", "").strip().lower() in 
     # old join(timeout=25) could hold the first requests ~25s at every boot.
     _BOOT_HYDRATING = True
     _BOOT_HYDRATING_SINCE = time.time()
+    ensure_watchdog_started()
     try:
         _hyd_thread = threading.Thread(target=_boot_hydrate_from_remote, daemon=True)
         _hyd_thread.start()
