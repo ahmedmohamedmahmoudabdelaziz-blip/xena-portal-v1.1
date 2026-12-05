@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.11.10 render-watchdog-gate-first 2026-12-06"
+XENA_BUILD = "v34.11.11 freeze-heartbeat+notif-retry 2026-12-06"
 PROMPT_VERSION = "v34.3.0"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -867,6 +867,11 @@ def redis_get_json(key):
             except Exception: return None
     return None
 
+# v34.11.11: the points snapshot refused the 900KB guard on EVERY 900s
+# sync cycle forever -- one warn per key per process is enough.
+_REDIS_TOO_LARGE_LOGGED = set()
+
+
 def redis_set_json(key, value, ttl=None):
     try:
         payload = json.dumps(value, default=str)
@@ -874,7 +879,9 @@ def redis_set_json(key, value, ttl=None):
         logger.warn("redis_serialize_failed", key=key, error=str(e))
         return False
     if len(payload) > REDIS_MAX_VALUE_BYTES:
-        logger.warn("redis_value_too_large", key=key, size_bytes=len(payload))
+        if key not in _REDIS_TOO_LARGE_LOGGED:
+            _REDIS_TOO_LARGE_LOGGED.add(key)
+            logger.warn("redis_value_too_large", key=key, size_bytes=len(payload))
         return False
     if not redis_healthy():
         _mem_set(key, payload, ttl)   # Phase 17: instance-local fallback
@@ -3462,6 +3469,14 @@ def _memory_stats():
             for _ln in _f:
                 if _ln.startswith("VmRSS:"):
                     stats["rss_mb"] = round(int(_ln.split()[1]) / 1024.0, 1)
+                elif _ln.startswith("RssAnon:"):
+                    # v34.11.11: anonymous RSS excludes reclaimable page
+                    # cache -- the honest numerator for the 75% pressure
+                    # trigger (cgroup_used reads ~61% at boot where the real
+                    # heap is ~45%). Logged first; the trigger switches only
+                    # after the numbers prove out.
+                    stats["rss_anon_mb"] = round(int(_ln.split()[1]) / 1024.0, 1)
+                if "rss_mb" in stats and "rss_anon_mb" in stats:
                     break
     except Exception:
         pass
@@ -3604,6 +3619,57 @@ def ensure_watchdog_started():
         if not _watch_thread_started:
             threading.Thread(target=_watchdog_loop, daemon=True).start()
             _watch_thread_started = True
+
+
+# v34.11.11: freeze heartbeat. The 45s watchdog names a STUCK STEP, but the
+# 2026-12-05/06 restarts came from ~27-50s WHOLE-PROCESS freezes (healthz
+# pings stop, then burst) that no single watched step owned -- the 21:48
+# freeze lasted ~27s, under the watchdog threshold, so no dump fired. This
+# daemon sleeps 1s and measures how LATE it wakes: a >3s-late wake means the
+# process (or the container) was frozen. It logs wall time vs CPU
+# (process_time) for the gap -- CPU barely advancing = Render CPU-quota
+# throttling froze the container; CPU advancing = something was computing,
+# and the frame dump shows what. That settles "feed scan or throttling?"
+# which one sample never could.
+_HEARTBEAT_LAG_SECONDS = 3.0
+_heartbeat_thread_started = False
+
+
+def _heartbeat_loop():
+    import faulthandler
+    last_wall = time.time()
+    last_cpu = time.process_time()
+    while True:
+        time.sleep(1)
+        now_wall = time.time()
+        now_cpu = time.process_time()
+        wall_gap = now_wall - last_wall
+        lag = wall_gap - 1.0
+        if lag > _HEARTBEAT_LAG_SECONDS:
+            try:
+                logger.warn("heartbeat_freeze",
+                            lag_s=round(lag, 1), wall_s=round(wall_gap, 1),
+                            cpu_s=round(now_cpu - last_cpu, 1),
+                            cpu_ratio=round((now_cpu - last_cpu) / wall_gap, 2))
+                # all current frames -> stderr -> gunicorn -> Render logs
+                faulthandler.dump_traceback(all_threads=True)
+            except Exception as _e:
+                try:
+                    logger.warn("heartbeat_dump_failed", error=str(_e))
+                except Exception:
+                    pass
+        last_wall = now_wall
+        last_cpu = now_cpu
+
+
+def ensure_heartbeat_started():
+    global _heartbeat_thread_started
+    if not RUNNING_ON_RENDER:
+        return
+    with _watch_lock:
+        if not _heartbeat_thread_started:
+            threading.Thread(target=_heartbeat_loop, daemon=True).start()
+            _heartbeat_thread_started = True
 
 _BOOT_HYDRATING = False
 _BOOT_HYDRATING_SINCE = 0.0
@@ -3826,6 +3892,14 @@ def _boot_hydrate_from_remote():
             logger.warn("boot_hydrate_points_failed", error=str(_e))
     finally:
         _BOOT_HYDRATING = False
+        # v34.11.11: the boot window's own receipt. warm_gate_expired firing
+        # WITHOUT a prior gate_cleared line means the gate really was shut
+        # for the full TTL; with one, the expiry line is an old-instance
+        # artifact. Settles the 21:45/21:46 log anomaly on the next boot.
+        logger.info("hydrate_done",
+                    seconds=round(time.time() - _BOOT_HYDRATING_SINCE, 1))
+        logger.info("gate_cleared", caller="hydrate",
+                    seconds=round(time.time() - _BOOT_HYDRATING_SINCE, 1))
 
 def _requests_live_topup():
     """Post-write freshness on Render WITHOUT a full 45-page walk: fetch just
@@ -13862,13 +13936,33 @@ def list_ticket_comments():
                                 "stale": _scan_is_stale(scan_c),
                                 "fast_path": True,
                                 "me_open_id": _caller_open_id(email)})
-    scan, scan_err = _fetch_all_comments(token)
-    if scan is None and uat:
-        # expired/insufficient UAT -- reads fall back to the tenant token
-        scan, scan_err = _fetch_all_comments(get_tenant_access_token())
+    # v34.11.11: cold-cache single-flight. This used to call
+    # _fetch_all_comments directly, which on a COLD cache (post-deploy, Redis
+    # flushed) scanned EVERY comment thread inline with no dedup -- N
+    # concurrent users arriving during a mirror miss each walked the whole
+    # base on 0.1 CPU (the 21:48 ~27s freeze window brackets exactly this
+    # call). A cache miss now routes through _scan_refresh (Redis lock +
+    # per-instance local lock): ONE holder scans, everyone else waits for
+    # the fresh copy. A warm cache still serves regardless of age, exactly
+    # as before. Applied to BOTH scan-path endpoints (the bell feed AND the
+    # per-ticket thread list) -- same stampede shape in both.
+    _t_scan0 = time.time()
+    scan = redis_get_json(COMMENTS_SCAN_CACHE_KEY)
+    if isinstance(scan, dict) and "items" in scan:
+        scan_err = None
+        _scan_cold = False
+    else:
+        _scan_cold = True
+        scan, scan_err = _scan_refresh(token)
+        if scan is None and uat:
+            # expired/insufficient UAT -- reads fall back to the tenant token
+            scan, scan_err = _scan_refresh(get_tenant_access_token())
     if scan is None:
         status = 502 if "failed" in str(scan_err) else 400
         return jsonify({"success": False, "error": scan_err}), status
+    logger.info("comments_scan_path", cold=_scan_cold,
+                fetch_ms=int((time.time() - _t_scan0) * 1000),
+                scan_items=len((scan or {}).get("items") or []))
     out, ids = [], []
     for c in scan["items"]:
         anchor = _comment_record_anchor(c)
@@ -15977,6 +16071,7 @@ def comments_feed():
     user, email, uat, token, err = _comments_caller()
     if err:
         return err
+    _t_feed0 = time.time()  # v34.11.11: per-path timing logs
     # Phase 15 (Miaoda mirror) fast path: the bell feed from the newest
     # Portal Comments rows — one sorted records/search, feed rows and
     # names/avatars pre-resolved inside the payload. Per-poll cost: 1 Feishu
@@ -16084,18 +16179,41 @@ def comments_feed():
                     it["unread"] = (not mine) and (it["uid"] not in seen) and (_notif_ms(clk) > wm)
                     if it["unread"]:
                         unread_n += 1
+                logger.info("comments_feed_mirror_path",
+                            ms=int((time.time() - _t_feed0) * 1000),
+                            items=len(items))
                 return jsonify({"success": True, "items": items, "count": len(items),
                                 "unread_count": unread_n,
                                 "truncated": bool((scan_c or {}).get("truncated")),
                                 "stale": _scan_is_stale(scan_c),
                                 "fast_path": True})
-    scan, scan_err = _fetch_all_comments(token)
-    if scan is None and uat:
-        # expired/insufficient UAT -- reads fall back to the tenant token
-        scan, scan_err = _fetch_all_comments(get_tenant_access_token())
+    # v34.11.11: cold-cache single-flight. This used to call
+    # _fetch_all_comments directly, which on a COLD cache (post-deploy, Redis
+    # flushed) scanned EVERY comment thread inline with no dedup -- N
+    # concurrent users arriving during a mirror miss each walked the whole
+    # base on 0.1 CPU (the 21:48 ~27s freeze window brackets exactly this
+    # call). A cache miss now routes through _scan_refresh (Redis lock +
+    # per-instance local lock): ONE holder scans, everyone else waits for
+    # the fresh copy. A warm cache still serves regardless of age, exactly
+    # as before. Applied to BOTH scan-path endpoints (the bell feed AND the
+    # per-ticket thread list) -- same stampede shape in both.
+    _t_scan0 = time.time()
+    scan = redis_get_json(COMMENTS_SCAN_CACHE_KEY)
+    if isinstance(scan, dict) and "items" in scan:
+        scan_err = None
+        _scan_cold = False
+    else:
+        _scan_cold = True
+        scan, scan_err = _scan_refresh(token)
+        if scan is None and uat:
+            # expired/insufficient UAT -- reads fall back to the tenant token
+            scan, scan_err = _scan_refresh(get_tenant_access_token())
     if scan is None:
         status = 502 if "failed" in str(scan_err) else 400
         return jsonify({"success": False, "error": scan_err}), status
+    logger.info("comments_scan_path", cold=_scan_cold,
+                fetch_ms=int((time.time() - _t_scan0) * 1000),
+                scan_items=len((scan or {}).get("items") or []))
     items, ids, rec_ids = [], [], []
     for c in scan["items"]:
         anchor = _comment_record_anchor(c)
@@ -16222,6 +16340,9 @@ def comments_feed():
         it["unread"] = (not mine) and (it["uid"] not in seen) and (_notif_ms(clk) > wm)
         if it["unread"]:
             unread_n += 1
+    logger.info("comments_feed_done", path="scan", cold=_scan_cold,
+                total_ms=int((time.time() - _t_feed0) * 1000),
+                items=len(items))
     return jsonify({"success": True, "items": items, "count": len(items),
                     "unread_count": unread_n,
                     "truncated": bool(scan.get("truncated")),
@@ -16248,25 +16369,68 @@ def _notif_ms(v):
         return 0.0
     return f * 1000.0 if 0 < f < 1e12 else f
 
+# v34.11.11: Feishu auth rejections worth exactly ONE retry with a fresh
+# token (99991677 = user token expired, seen in production on Render).
+_NOTIF_AUTH_CODES = (99991663, 99991668, 99991677)
+
+
+def _notif_fresh_token(ek, old_token):
+    """ONE recovery token for an auth-rejected Portal Notif State call. The
+    caller's cached UAT dies mid-shift on a long-lived Render process
+    (99991677) -- Vercel's cold starts masked this by minting fresh tokens
+    every invocation. The refresh runs through _refresh_user_token, which is
+    already serialized by _refresh_lock and stores the rotated pair
+    immediately (Feishu refresh tokens are single-use), so concurrent
+    callers cannot invalidate each other. Falls back to the tenant token
+    (the app collaborates on the base). Returns a token worth one retry, or
+    None."""
+    try:
+        oid = _caller_open_id(ek)
+        if oid:
+            fresh = _get_cached_uat(oid) or _refresh_user_token(oid)
+            if fresh and fresh != old_token:
+                return fresh
+        tenant = get_tenant_access_token()
+        if tenant and tenant != old_token:
+            return tenant
+    except Exception:
+        pass
+    return None
+
+
 def _notif_state_load_base(ek, token):
     """(seen_list, watermark) from the Portal Notif State table; None on any
     error. This is the DURABLE copy of the bell read-state (Phase 18) — Redis
     / the per-instance mem fallback lose it whenever Vercel recycles or
-    re-routes an instance, which is exactly when cleared badges came back."""
-    try:
+    re-routes an instance, which is exactly when cleared badges came back.
+    v34.11.11: an auth rejection gets ONE retry with a refreshed/tenant
+    token (was: silent empty state on every expired cached UAT)."""
+    def _do(tk):
         resp = feishu_session.post(
             f"https://open.feishu.cn/open-apis/bitable/v1/apps/{BASE_ID}/tables/{NOTIF_STATE_TABLE_ID}/records/search",
-            headers={"Authorization": f"Bearer {token}",
+            headers={"Authorization": f"Bearer {tk}",
                      "Content-Type": "application/json; charset=utf-8"},
             params={"page_size": 1},
             json={"filter": {"conjunction": "and", "conditions": [
                       {"field_name": "Email", "operator": "is", "value": [ek]}]},
                   "field_names": ["Email", "Seen", "Watermark"]},
             timeout=10)
-        data = resp.json()
+        return resp.json()
+    try:
+        data = _do(token)
     except Exception as e:
         _bg_error("notif_state_load", e)
         return None
+    if data.get("code") in _NOTIF_AUTH_CODES:
+        _fresh = _notif_fresh_token(ek, token)
+        if _fresh:
+            try:
+                data = _do(_fresh)
+                logger.info("notif_state_token_retry", stage="load",
+                            ok=(data.get("code") == 0))
+            except Exception as e:
+                _bg_error("notif_state_load", e)
+                return None
     if data.get("code") != 0:
         _bg_error("notif_state_load", f"{data.get('code')}: {data.get('msg')}")
         return None
@@ -16285,21 +16449,37 @@ def _notif_state_load_base(ek, token):
 
 def _notif_state_save_base(ek, seen, wm, token):
     """Upsert the caller's Portal Notif State row (best-effort — a failed save
-    must never break the mark-read response)."""
-    try:
+    must never break the mark-read response). v34.11.11: ONE auth-retry with
+    a refreshed/tenant token; on success the retried token also carries the
+    write below."""
+    def _search(tk):
         resp = feishu_session.post(
             f"https://open.feishu.cn/open-apis/bitable/v1/apps/{BASE_ID}/tables/{NOTIF_STATE_TABLE_ID}/records/search",
-            headers={"Authorization": f"Bearer {token}",
+            headers={"Authorization": f"Bearer {tk}",
                      "Content-Type": "application/json; charset=utf-8"},
             params={"page_size": 1},
             json={"filter": {"conjunction": "and", "conditions": [
                       {"field_name": "Email", "operator": "is", "value": [ek]}]},
                   "field_names": ["Email"]},
             timeout=10)
-        data = resp.json()
+        return resp.json()
+    try:
+        data = _search(token)
     except Exception as e:
         _bg_error("notif_state_save", e)
         return False
+    if data.get("code") in _NOTIF_AUTH_CODES:
+        _fresh = _notif_fresh_token(ek, token)
+        if _fresh:
+            try:
+                data = _search(_fresh)
+                logger.info("notif_state_token_retry", stage="save",
+                            ok=(data.get("code") == 0))
+                if data.get("code") == 0:
+                    token = _fresh  # the write below uses the working token
+            except Exception as e:
+                _bg_error("notif_state_save", e)
+                return False
     if data.get("code") != 0:
         _bg_error("notif_state_save", f"{data.get('code')}: {data.get('msg')}")
         return False
@@ -21036,6 +21216,7 @@ if RUNNING_ON_RENDER or os.environ.get("XENA_BOOT_SYNC", "").strip().lower() in 
     _BOOT_HYDRATING = True
     _BOOT_HYDRATING_SINCE = time.time()
     ensure_watchdog_started()
+    ensure_heartbeat_started()
     try:
         _hyd_thread = threading.Thread(target=_boot_hydrate_from_remote, daemon=True)
         _hyd_thread.start()
