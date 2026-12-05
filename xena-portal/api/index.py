@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.11.7 render-threaded-server 2026-12-05"
+XENA_BUILD = "v34.11.8 render-healthz-memlog-warmgate 2026-12-06"
 PROMPT_VERSION = "v34.3.0"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -1299,6 +1299,9 @@ def _github_buildsnap(filename, strip_fields=None):
             snap = json.loads(text)
             if isinstance(snap, dict) and snap.get("data") is not None:
                 data = snap["data"]
+        # v34.11.8: drop the ~27MB raw text NOW (before caching/storing) so
+        # the store-time gc + malloc_trim can actually return it to the OS.
+        text = None
         if isinstance(data, list):
             if len(_github_data_cache) > 8:
                 _github_data_cache.clear()   # only 4 files exist; crude bound is fine
@@ -3442,6 +3445,89 @@ else:
 # Passed to fetch_feishu_records(strip_fields=...); None = keep everything.
 SNAPSHOT_STRIP = REQUESTS_SNAPSHOT_STRIP_FIELDS if REQUESTS_SNAPSHOT_STRIP_ENABLED else None
 
+
+def _memory_stats():
+    """v34.11.8: self-diagnosing restarts. Process RSS (/proc), peak RSS
+    since boot (ru_maxrss -- so a spike BETWEEN two /api/health pings still
+    shows up), and the cgroup usage/limit that Render actually enforces
+    (v2 and v1 paths). All best-effort: every read is individually guarded."""
+    stats = {}
+    try:
+        import resource
+        stats["peak_rss_mb"] = round(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss / 1024.0, 1)
+    except Exception:
+        pass
+    try:
+        with open("/proc/self/status") as _f:
+            for _ln in _f:
+                if _ln.startswith("VmRSS:"):
+                    stats["rss_mb"] = round(int(_ln.split()[1]) / 1024.0, 1)
+                    break
+    except Exception:
+        pass
+    for _cur, _max in (("/sys/fs/cgroup/memory.current", "/sys/fs/cgroup/memory.max"),
+                       ("/sys/fs/cgroup/memory/memory.usage_in_bytes", "/sys/fs/cgroup/memory/memory.limit_in_bytes")):
+        try:
+            with open(_cur) as _f:
+                stats["cgroup_used_mb"] = round(int(_f.read().strip()) / 1048576.0, 1)
+            with open(_max) as _f:
+                _mx = _f.read().strip()
+                stats["cgroup_limit_mb"] = round(int(_mx) / 1048576.0, 1) if _mx.isdigit() else _mx
+            break
+        except Exception:
+            continue
+    return stats
+
+
+def _release_memory_to_os():
+    """v34.11.8: after a snapshot swap, return freed pages to the OS.
+    gc.collect() frees memory inside Python, but glibc usually KEEPS the
+    freed pages mapped (RSS stays pinned at the peak), so the next reload
+    peaks higher until the 512MB cgroup OOM-kills the container --
+    malloc_trim(0) hands them back. Wrapped so it is a no-op off glibc
+    (macOS dev boxes, musl, Vercel -- harmless everywhere)."""
+    try:
+        import gc
+        gc.collect()
+    except Exception:
+        pass
+    try:
+        import ctypes
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+    except Exception:
+        pass
+
+
+# v34.11.8: True from import until the boot hydrate thread finishes (hit or
+# miss). While set, data routes answer 503 + Retry-After (see _warm_gate) so
+# the first seconds after a Render (re)start never hit the slow live lane or
+# serve a partial snapshot. Render-only in effect: the gate also requires
+# RUNNING_ON_RENDER, so this is inert on Vercel.
+_BOOT_HYDRATING = False
+
+_WARM_GATE_EXEMPT = (
+    "/api/health", "/api/app-version", "/api/login", "/api/callback",
+    "/api/auth/", "/api/webhook/feishu",
+)
+
+def _warm_gate():
+    """v34.11.8 (agreed in the joint review): while the boot hydrate runs,
+    answer 503 + Retry-After: 5 on /api data routes. The frontend proxy
+    shield treats this exactly like a Render proxy 502/503/504 -- "server
+    restarting, retrying..." with a short backoff. Health/auth/webhook
+    routes stay open."""
+    if not (RUNNING_ON_RENDER and _BOOT_HYDRATING):
+        return None
+    path = request.path
+    if not path.startswith("/api/"):
+        return None
+    for prefix in _WARM_GATE_EXEMPT:
+        if path.startswith(prefix):
+            return None
+    return jsonify({"ok": False, "success": False, "code": "SERVER_WARMING",
+                    "error": "Server is restarting, retry in a few seconds.",
+                    "retry_after": 5}), 503, {"Retry-After": "5"}
+
 def _background_sync_requests_table():
     with _bg_sync_lock:
         # v26c stuck-flag fix: same freeze-leftover guard as the points sync.
@@ -3534,7 +3620,12 @@ def _store_requests_snapshot(data, generated_at, source, t0):
     # ~250MB re-parse every cycle -> the OOM kill loop Ahmed screenshotted.
     # (no code needed -- the entry simply stays in place now)
     logger.info("requests_snapshot_loaded", source=source, rows=len(items),
-                strip=bool(SNAPSHOT_STRIP), seconds=round(time.time() - t0, 1))
+                strip=bool(SNAPSHOT_STRIP), seconds=round(time.time() - t0, 1),
+                mem=_memory_stats())
+    # v34.11.8: gc + malloc_trim after the swap -- the just-replaced old
+    # snapshot (and the raw ~27.5MB text) is garbage now; without malloc_trim
+    # glibc keeps those pages and every reload peaks a bit higher.
+    _release_memory_to_os()
 
 def _store_points_snapshot(data, generated_at, source, t0):
     items = list(data) if isinstance(data, list) else []
@@ -3553,7 +3644,9 @@ def _store_points_snapshot(data, generated_at, source, t0):
     except Exception:
         pass
     logger.info("points_snapshot_loaded", source=source, rows=len(items),
-                seconds=round(time.time() - t0, 1))
+                seconds=round(time.time() - t0, 1), mem=_memory_stats())
+    # v34.11.8: gc + malloc_trim after the swap (see _store_requests_snapshot).
+    _release_memory_to_os()
 
 _BOOT_DEFER_REQUESTS = False
 _BOOT_DEFER_POINTS = False
@@ -3563,7 +3656,7 @@ def _boot_hydrate_from_remote():
     22.5k-row live fetch storm at every restart/redeploy/spin-up. Sets a
     per-table defer flag so each sync loop skips its first immediate run only
     when its own table actually hydrated."""
-    global _BOOT_DEFER_REQUESTS, _BOOT_DEFER_POINTS
+    global _BOOT_DEFER_REQUESTS, _BOOT_DEFER_POINTS, _BOOT_HYDRATING
     try:
         _t0 = time.time()
         # v34.11.6: streaming strip-parse at boot too (same OOM fix).
@@ -3585,6 +3678,8 @@ def _boot_hydrate_from_remote():
             logger.warn("boot_hydrate_points_miss", source=_src)
     except Exception as _e:
         logger.warn("boot_hydrate_points_failed", error=str(_e))
+    # v34.11.8: warm-up complete (hydrated or missed) -- open the data routes.
+    _BOOT_HYDRATING = False
 
 def _requests_live_topup():
     """Post-write freshness on Render WITHOUT a full 45-page walk: fetch just
@@ -3894,6 +3989,10 @@ def _security_headers(resp):
     resp.headers.setdefault("Referrer-Policy", "strict-origin-when-cross-origin")
     return resp
 
+# v34.11.8: warm gate runs FIRST -- during boot warm-up we 503 data routes
+# before the access gate (or anything else) spends work on them.
+app.before_request(_warm_gate)
+
 # Phase 51: blanket access gate — runs on every /api request (see the
 # definition above for the full rationale and the exempt list).
 app.before_request(_access_gate)
@@ -4114,7 +4213,9 @@ def app_version():
                     "render": bool(RUNNING_ON_RENDER),
                     # v34.11.5: boot-hydrate + GitHub-tier fingerprints, same curl.
                     "hydrate": bool(_BOOT_DEFER_REQUESTS),
-                    "github": bool(XENA_DATA_REPO and XENA_DATA_TOKEN)})
+                    "github": bool(XENA_DATA_REPO and XENA_DATA_TOKEN),
+                    # v34.11.8: /healthz + warm-gate + memlog fingerprint.
+                    "healthz": True, "warm_gate": True})
 
 @app.route('/api/auth/check-session', methods=['GET'])
 def check_session():
@@ -11592,6 +11693,17 @@ def pull_assigned_ticket():
 
     return jsonify({"tickets": matches})
 
+@app.route('/healthz', methods=['GET'])
+def healthz():
+    """v34.11.8: Render health-check endpoint. MUST never touch the sync
+    locks, the snapshot, Redis, or Feishu -- under load those can block, the
+    check times out, and Render restarts the container (one of the two live
+    theories for Ahmed's 2026-12-05 work-hours restarts; /api/health does
+    live Feishu probes and can NOT serve as the check). A bare 200 here makes
+    the health check a pure "is the HTTP stack alive" probe."""
+    return jsonify({"ok": True, "build": XENA_BUILD})
+
+
 @app.route('/api/health', methods=['GET'])
 def health():
     with _bg_sync_lock:
@@ -11697,6 +11809,7 @@ def health():
         "record_batch_err": record_batch_err,
         "record_batch_has_mtime": record_batch_has_mtime,
         "mock_mode_active": MOCK_MODE,
+        "memory": _memory_stats(),  # v34.11.8: RSS + peak + cgroup, so the next restart self-diagnoses
     })
 
 # ============================================================================
@@ -20754,12 +20867,16 @@ logger.info("boot_flags", build=XENA_BUILD,
             signals={_k: bool(os.environ.get(_k)) for _k in _RENDER_SIGNAL_KEYS},
             github_repo=bool(XENA_DATA_REPO), github_token=bool(XENA_DATA_TOKEN))
 if RUNNING_ON_RENDER or os.environ.get("XENA_BOOT_SYNC", "").strip().lower() in ("1", "true", "yes", "on"):
+    # v34.11.8: NO join -- the import must finish immediately so gunicorn
+    # workers start serving at once (/healthz answers instantly, data routes
+    # 503 via the warm gate until the hydrate thread clears the flag). The
+    # old join(timeout=25) could hold the first requests ~25s at every boot.
+    _BOOT_HYDRATING = True
     try:
         _hyd_thread = threading.Thread(target=_boot_hydrate_from_remote, daemon=True)
         _hyd_thread.start()
-        _hyd_thread.join(timeout=25)
     except Exception:
-        pass
+        _BOOT_HYDRATING = False
     try:
         ensure_background_sync_started()
     except Exception:
