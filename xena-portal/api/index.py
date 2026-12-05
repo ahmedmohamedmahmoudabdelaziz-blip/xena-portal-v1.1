@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.11.6 render-oom-shastream+analytics-fast 2026-12-05"
+XENA_BUILD = "v34.11.7 render-threaded-server 2026-12-05"
 PROMPT_VERSION = "v34.3.0"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -20770,4 +20770,13 @@ if RUNNING_ON_RENDER or os.environ.get("XENA_BOOT_SYNC", "").strip().lower() in 
         pass
 
 if __name__ == '__main__':
-    app.run(debug=False, host='0.0.0.0', port=int(os.environ.get('PORT', 5000)))
+    # v34.11.7 (2026-12-05): threaded=True -- the default single-threaded
+    # Werkzeug server serialized EVERY request on Render, so one slow call
+    # (analytics ~21s, points ~41s, a save with image uploads) blocked all
+    # others until Render's proxy answered with an HTML error page -> the
+    # frontend's res.json() threw "Unexpected token" (Ahmed's recurring
+    # "Quick pick failed" toasts on pull-ticket / Done-by / save). Threaded
+    # mode lets concurrent requests through; the snapshot lives in one
+    # process either way, so memory is unchanged. (On Vercel this block is
+    # unused; gunicorn on Render ignores __main__ too -- harmless.)
+    app.run(debug=False, host='0.0.0.0', port=int(os.environ.get('PORT', 5000)), threaded=True)

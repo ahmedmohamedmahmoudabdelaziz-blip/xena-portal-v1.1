@@ -21047,20 +21047,27 @@ async function twQuickPickDoneBy(pickerId, query, btnEl) {
     // the choose" -- tapping the ALREADY-ACTIVE chip clears the Done by pick
     // instead of re-selecting the same person.
     if (btnEl && btnEl.classList.contains('active')) { twClearUserPicker(pickerId); return; }
-    try {
-        const res = await fetch(`/api/members/search?q=${encodeURIComponent(query)}&uat=${encodeURIComponent(loggedUat)}`);
-        const data = await res.json();
-        if (!data.success || !Array.isArray(data.results) || !data.results.length) {
-            ToastManager.show(`No member found for "${query}" -- type the name instead.`, 'warning');
+    // v34.11.7: one silent retry -- while the box is busy with a heavy request,
+    // Render's proxy can answer with an HTML error page instead of JSON, which
+    // used to surface as "Quick pick failed: Unexpected token".
+    for (let attempt = 0; attempt < 2; attempt++) {
+        try {
+            const res = await fetch(`/api/members/search?q=${encodeURIComponent(query)}&uat=${encodeURIComponent(loggedUat)}`);
+            const data = await res.json();
+            if (!data.success || !Array.isArray(data.results) || !data.results.length) {
+                ToastManager.show(`No member found for "${query}" -- type the name instead.`, 'warning');
+                return;
+            }
+            const q = query.toLowerCase();
+            let idx = data.results.findIndex(m => (m.name || '').toLowerCase().includes(q));
+            if (idx < 0) idx = 0;
+            window.__twMemberResults[pickerId] = data.results;
+            twPickMember(pickerId, idx);
             return;
+        } catch (e) {
+            if (attempt === 0) { await new Promise(r => setTimeout(r, 1500)); continue; }
+            ToastManager.show('Quick pick failed: ' + e.message, 'error');
         }
-        const q = query.toLowerCase();
-        let idx = data.results.findIndex(m => (m.name || '').toLowerCase().includes(q));
-        if (idx < 0) idx = 0;
-        window.__twMemberResults[pickerId] = data.results;
-        twPickMember(pickerId, idx);
-    } catch (e) {
-        ToastManager.show('Quick pick failed: ' + e.message, 'error');
     }
 }
 
@@ -30872,7 +30879,7 @@ document.addEventListener('keydown', function(e){
     if(drawer&&drawer.classList.contains('open')) drawer.classList.remove('open');
 });
 
-window.SAM19_BUILD='v34.11.6 render-oom-shastream+analytics-fast 2026-12-05';
+window.SAM19_BUILD='v34.11.7 render-threaded-server 2026-12-05';
 (function(){
 if(window.__sam19)return;window.__sam19=true;
 
