@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.11.8 render-healthz-memlog-warmgate 2026-12-06"
+XENA_BUILD = "v34.11.9 render-warmgate-ttl 2026-12-06"
 PROMPT_VERSION = "v34.3.0"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -3504,6 +3504,13 @@ def _release_memory_to_os():
 # serve a partial snapshot. Render-only in effect: the gate also requires
 # RUNNING_ON_RENDER, so this is inert on Vercel.
 _BOOT_HYDRATING = False
+_BOOT_HYDRATING_SINCE = 0.0
+# Hard ceiling on the warm window. Live lesson (2026-12-06, first v34.11.8
+# deploy): when GitHub black-holes from Render, the hydrate thread can take
+# minutes (timeout=30 x 3 attempts per file) -- WITHOUT this TTL the gate
+# 503'd every data route the whole time (a self-inflicted outage). 150s is
+# ~10x the healthy hydrate (~3s) and under Render's own restart patience.
+_WARM_GATE_MAX_SECONDS = 150
 
 _WARM_GATE_EXEMPT = (
     "/api/health", "/api/app-version", "/api/login", "/api/callback",
@@ -3516,7 +3523,15 @@ def _warm_gate():
     shield treats this exactly like a Render proxy 502/503/504 -- "server
     restarting, retrying..." with a short backoff. Health/auth/webhook
     routes stay open."""
+    global _BOOT_HYDRATING
     if not (RUNNING_ON_RENDER and _BOOT_HYDRATING):
+        return None
+    # TTL: a stuck/slow hydrate must never hold the data routes hostage --
+    # after _WARM_GATE_MAX_SECONDS the gate opens permanently (the routes
+    # then serve via the normal tiers, exactly as pre-v34.11.8).
+    if time.time() - _BOOT_HYDRATING_SINCE > _WARM_GATE_MAX_SECONDS:
+        _BOOT_HYDRATING = False
+        logger.warn("warm_gate_expired", seconds=_WARM_GATE_MAX_SECONDS)
         return None
     path = request.path
     if not path.startswith("/api/"):
@@ -3725,6 +3740,15 @@ def _background_sync_loop():
     # full interval -- no immediate re-fetch right after boot.
     if _BOOT_DEFER_REQUESTS:
         time.sleep(BACKGROUND_SYNC_INTERVAL)
+    else:
+        # v34.11.9: the import-time join is gone, so give the boot hydrate
+        # the network FIRST (bounded) -- without this, hydrate + both sync
+        # loops fire competing GitHub/live fetch storms at every restart
+        # (observed live: all three stuck >12 min after the v34.11.8 deploy).
+        _wait = 0
+        while _BOOT_HYDRATING and _wait < 90:
+            time.sleep(2)
+            _wait += 2
     while True:
         _background_sync_requests_table()
         time.sleep(BACKGROUND_SYNC_INTERVAL)
@@ -3889,6 +3913,12 @@ def _background_sync_points_loop():
     # v34.11.5: same boot-hydrate deferral as the requests loop.
     if _BOOT_DEFER_POINTS:
         time.sleep(BACKGROUND_SYNC_INTERVAL)
+    else:
+        # v34.11.9: bounded wait for the boot hydrate (see requests loop).
+        _wait = 0
+        while _BOOT_HYDRATING and _wait < 90:
+            time.sleep(2)
+            _wait += 2
     while True:
         _background_sync_points_table()
         time.sleep(BACKGROUND_SYNC_INTERVAL)
@@ -20872,6 +20902,7 @@ if RUNNING_ON_RENDER or os.environ.get("XENA_BOOT_SYNC", "").strip().lower() in 
     # 503 via the warm gate until the hydrate thread clears the flag). The
     # old join(timeout=25) could hold the first requests ~25s at every boot.
     _BOOT_HYDRATING = True
+    _BOOT_HYDRATING_SINCE = time.time()
     try:
         _hyd_thread = threading.Thread(target=_boot_hydrate_from_remote, daemon=True)
         _hyd_thread.start()
