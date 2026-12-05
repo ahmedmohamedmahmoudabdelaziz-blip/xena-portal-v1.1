@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.11.5 render-boot-hydrate-light 2026-12-05"
+XENA_BUILD = "v34.11.6 render-oom-shastream+analytics-fast 2026-12-05"
 PROMPT_VERSION = "v34.3.0"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -1193,10 +1193,82 @@ def _github_meta():
             pass
     return _github_meta_cache["meta"]
 
-def _github_buildsnap(filename):
+def _parse_snapshot_data_streaming(text, strip_fields=None):
+    """v34.11.6 (Render 512MB OOM fix, Ahmed 2026-12-05: "why still like that"
+    with Events showing OOM kills exactly 15 min apart): json.loads() on the
+    ~27MB unstripped requests snapshot peaks at ~250MB of parsed Python
+    objects; with the previous copy (~100MB stripped) still resident that is
+    what OOM-killed the instance at EVERY 900s reload. This walks the
+    top-level object's members and the "data" array with
+    JSONDecoder.raw_decode record-by-record, so only ONE record's unstripped
+    graph is alive at a time, and applies the Render field strip to each
+    record as it is parsed. Peak drops to ~the stripped result size. Returns
+    the list of records, or None when no well-formed "data" array is found."""
+    dec = json.JSONDecoder()
+    n = len(text)
+
+    def _skip_ws(idx):
+        while idx < n and text[idx] in ' \t\r\n':
+            idx += 1
+        return idx
+
+    idx = _skip_ws(0)
+    if idx >= n or text[idx] != '{':
+        return None
+    idx += 1
+    while True:
+        idx = _skip_ws(idx)
+        if idx >= n or text[idx] == '}':
+            return None                       # no "data" member in the object
+        if text[idx] == ',':
+            idx += 1
+            continue
+        key, idx = dec.raw_decode(text, idx)
+        idx = _skip_ws(idx)
+        if idx >= n or text[idx] != ':':
+            return None
+        idx = _skip_ws(idx + 1)
+        if key == "data":
+            if idx >= n or text[idx] != '[':
+                return None
+            idx += 1
+            out = []
+            while True:
+                idx = _skip_ws(idx)
+                if idx >= n:
+                    return None              # malformed -- refuse partial data
+                if text[idx] == ']':
+                    return out
+                if text[idx] == ',':
+                    idx += 1
+                    continue
+                rec, idx = dec.raw_decode(text, idx)
+                if strip_fields and isinstance(rec, dict):
+                    f = rec.get("fields")
+                    if isinstance(f, dict):
+                        for sf in strip_fields:
+                            f.pop(sf, None)
+                out.append(rec)
+        _disc, idx = dec.raw_decode(text, idx)  # other top-level member (small scalar)
+
+# ^ NOTE: the value of a non-"data" member is parsed and discarded -- the
+# snapshot writer only ever puts scalars beside "data", so this costs nothing.
+
+
+
+def _github_buildsnap(filename, strip_fields=None):
     """Return (data, generated_at) from the GitHub-repo snapshot, or (None, None).
     The per-file cache is keyed by the content sha256 from meta.json: unchanged
-    content is never re-downloaded even when meta's verified-at time moves."""
+    content is never re-downloaded even when meta's verified-at time moves.
+
+    v34.11.6: the cache entry is now KEPT after the snapshot is stored (the
+    store helpers strip in place, so the cache and _bg_sync share the same
+    stripped dicts -- keeping the outer list costs ~1.4MB of pointers, not a
+    second copy). This restores the sha-skip: an unchanged sha256 means an
+    unchanged snapshot, so most 900s cycles return here WITHOUT re-downloading
+    or re-parsing anything. Before this fix the store helpers popped the
+    cache, forcing a full download + ~250MB parse every cycle -> OOM kill
+    every 15 minutes on Render (exactly Ahmed's 2:33/2:48 crash pattern)."""
     meta = _github_meta()
     if not meta:
         return None, None
@@ -1214,20 +1286,34 @@ def _github_buildsnap(filename):
         return None, None
     try:
         import gzip as _gz
-        snap = json.loads(_gz.decompress(raw).decode("utf-8"))
-        if isinstance(snap, dict) and snap.get("data") is not None:
+        text = _gz.decompress(raw).decode("utf-8")
+        data = None
+        if RUNNING_ON_RENDER and strip_fields:
+            # v34.11.6: streaming strip-parse (see _parse_snapshot_data_streaming).
+            # Render-only: Vercel keeps the byte-identical json.loads path below.
+            data = _parse_snapshot_data_streaming(text, strip_fields=strip_fields)
+            logger.info("github_snap_stream_parse", file=filename,
+                        rows=(len(data) if isinstance(data, list) else -1),
+                        strip=len(strip_fields))
+        else:
+            snap = json.loads(text)
+            if isinstance(snap, dict) and snap.get("data") is not None:
+                data = snap["data"]
+        if isinstance(data, list):
             if len(_github_data_cache) > 8:
                 _github_data_cache.clear()   # only 4 files exist; crude bound is fine
-            _github_data_cache[filename] = (sha, snap["data"])
-            return snap["data"], gen
+            _github_data_cache[filename] = (sha, data)
+            return data, gen
     except Exception as e:
         logger.warn("github_snap_decode_failed", file=filename, error=str(e))
     return None, None
 
-def _remote_buildsnap(filename):
+def _remote_buildsnap(filename, strip_fields=None):
     """Fresher of the two remote snapshots: GitHub repo (Phase 53) vs Redis
-    (Phase 52). Returns (data, generated_at, source) or (None, None, None)."""
-    gh_data, gh_mtime = _github_buildsnap(filename)
+    (Phase 52). Returns (data, generated_at, source) or (None, None, None).
+    v34.11.6: strip_fields is forwarded to _github_buildsnap (streaming
+    strip-parse on Render; None keeps the legacy full-parse path)."""
+    gh_data, gh_mtime = _github_buildsnap(filename, strip_fields=strip_fields)
     r_data, r_mtime = _redis_buildsnap(filename)
     if gh_data is not None and (r_data is None or (gh_mtime or 0) >= (r_mtime or 0)):
         return gh_data, gh_mtime, "github_buildsnap"
@@ -1283,7 +1369,11 @@ def load_local_json(filename):
     # Redis (Phase 52) and disk-baked. Early in the migration the baked file
     # from the last build is still the freshest and keeps serving seamlessly;
     # once the GitHub runner is live, its 30-min pushes win every time.
-    snap_data, snap_mtime, snap_source = _remote_buildsnap(filename)
+    # v34.11.6: keep the Render strip consistent on every remote load of the
+    # requests snapshot (fallback path; the Render-first branch in
+    # get_requests_table_snapshot normally serves _bg_sync before this).
+    snap_data, snap_mtime, snap_source = _remote_buildsnap(
+        filename, strip_fields=(SNAPSHOT_STRIP if filename == "requests.json" else None))
     if snap_data is not None and (disk_data is None or (snap_mtime or 0) >= (disk_mtime or 0)):
         with _local_json_lock:
             _local_json_cache[filename] = (snap_data, time.time())
@@ -3143,8 +3233,29 @@ def run_analytics(all_items, from_dt, to_dt, region_filter, acm_filter, type_fil
     allowed_acms_set = set([a.lower() for a in allowed_acms]) if allowed_acms else {"all"}
     allowed_regs_set = set([r.lower() for r in allowed_regs]) if allowed_regs else {"all"}
 
+    # v34.11.6 (Ahmed 2026-12-05: analytics took ~22-25s even for a single
+    # month on Render; Vercel's fast CPU hid it): the executor map below built
+    # a full 12-field map for EVERY row (22.5k x person/lookup unwrapping)
+    # BEFORE the date filter ran. Extract ONLY the date field first (one dict
+    # lookup + one timestamp parse per row -- the same aliases and parser
+    # _build_field_map_safe uses), drop out-of-range rows, then map just the
+    # survivors. A current-month query touches ~2k rows instead of 22.5k.
+    # Semantics are identical to the previous post-map date filter (rows with
+    # no parseable date are excluded whenever a range is given); scanned_rows
+    # still reports the full table size.
+    scan_items = all_items
+    if from_dt or to_dt:
+        scan_items = []
+        for _item in all_items:
+            _f = _item.get("fields", {})
+            _d = parse_feishu_date(get_field_local(_f, "Submitted on Copy", "Submitted on", "Created Time"))
+            if not _d: continue
+            if from_dt and _d < from_dt: continue
+            if to_dt and _d >= to_dt: continue
+            scan_items.append(_item)
+
     with ThreadPoolExecutor(max_workers=10) as executor:
-        normalized_maps = list(executor.map(_build_field_map_safe, all_items))
+        normalized_maps = list(executor.map(_build_field_map_safe, scan_items))
 
     for fm in normalized_maps:
         record_dt = fm["date"]
@@ -3350,7 +3461,8 @@ def _background_sync_requests_table():
         if RUNNING_ON_RENDER:
             try:
                 _t0 = time.time()
-                _data, _gen, _src = _remote_buildsnap("requests.json")
+                # v34.11.6: streaming strip-parse for the reload (OOM fix).
+                _data, _gen, _src = _remote_buildsnap("requests.json", strip_fields=SNAPSHOT_STRIP)
                 if _data:
                     _store_requests_snapshot(_data, _gen, _src, _t0)
                     return
@@ -3413,12 +3525,14 @@ def _store_requests_snapshot(data, generated_at, source, t0):
         _bg_sync["updated_at"]      = now
         _bg_sync["fetch_complete"]  = True
         _bg_sync["stop_reason"]     = f"remote snapshot ({source})"
-    # The buildsnap cache holds the full UNSTRIPPED copy (~150-250MB parsed) --
-    # drop it; each 900s cycle re-downloads a ~2.3MB gzip, GitHub is unmetered.
-    try:
-        _github_data_cache.pop("requests.json", None)
-    except Exception:
-        pass
+    # v34.11.6: KEEP the buildsnap sha cache. The strip above mutates the same
+    # dicts the cache references, so the cache now holds the same STRIPPED
+    # records _bg_sync serves (only a ~1.4MB outer list of pointers is
+    # duplicated). Keeping it restores the sha-skip in _github_buildsnap:
+    # an unchanged sha256 short-circuits the whole 900s reload without any
+    # download or parse. Popping it here (v34.11.5) is what forced a full
+    # ~250MB re-parse every cycle -> the OOM kill loop Ahmed screenshotted.
+    # (no code needed -- the entry simply stays in place now)
     logger.info("requests_snapshot_loaded", source=source, rows=len(items),
                 strip=bool(SNAPSHOT_STRIP), seconds=round(time.time() - t0, 1))
 
@@ -3430,10 +3544,9 @@ def _store_points_snapshot(data, generated_at, source, t0):
         _bg_points_sync["updated_at"]     = now
         _bg_points_sync["fetch_complete"] = True
         _bg_points_sync["stop_reason"]    = f"remote snapshot ({source})"
-    try:
-        _github_data_cache.pop("points.json", None)
-    except Exception:
-        pass
+    # v34.11.6: keep the sha cache (see _store_requests_snapshot) -- unchanged
+    # points snapshots skip the download/parse on every 900s cycle too.
+    # (no code needed -- the entry simply stays in place now)
     try:
         if items:
             _wallet_map_seed(items)
@@ -3453,7 +3566,8 @@ def _boot_hydrate_from_remote():
     global _BOOT_DEFER_REQUESTS, _BOOT_DEFER_POINTS
     try:
         _t0 = time.time()
-        _data, _gen, _src = _remote_buildsnap("requests.json")
+        # v34.11.6: streaming strip-parse at boot too (same OOM fix).
+        _data, _gen, _src = _remote_buildsnap("requests.json", strip_fields=SNAPSHOT_STRIP)
         if _data:
             _store_requests_snapshot(_data, _gen, _src, _t0)
             _BOOT_DEFER_REQUESTS = True
@@ -9433,6 +9547,16 @@ def agency_list():
         "stop_reason": ("" if fetch_complete else stop_reason),
     })
 
+# v34.11.6: short-TTL analytics result cache. Keyed by every analytics input
+# PLUS the requests snapshot's updated_at, so a background reload or a ticket
+# top-up invalidates entries immediately (freshness beats hit-rate; a miss
+# costs the same as before). Stores the serialized payload so a hit can never
+# mutate the cached object. Bypassed with nocache=1. Bound to 16 entries --
+# worst case a few MB of small stats dicts, nothing on a 512MB budget.
+ANALYTICS_CACHE_TTL_SECONDS = int(os.environ.get("ANALYTICS_CACHE_TTL_SECONDS", "300"))
+_analytics_cache = {}
+_analytics_cache_lock = threading.Lock()
+
 @app.route('/api/analytics', methods=['GET', 'POST'])
 @rate_limit(*RATE_LIMIT_ANALYTICS)
 def analytics():
@@ -9491,6 +9615,30 @@ def analytics():
 
     all_items, master_keys, fetch_complete, stop_reason, from_bg_cache = get_requests_table_snapshot(from_dt=oldest_dt)
 
+    # v34.11.6: cache probe (see ANALYTICS_CACHE_TTL_SECONDS above). The key
+    # includes the snapshot's updated_at, so a reload/top-up invalidates it.
+    _acm_key = tuple(sorted(acm_filter)) if isinstance(acm_filter, set) else acm_filter
+    _allow_a_key = tuple(sorted(allowed_acms)) if isinstance(allowed_acms, (list, tuple, set)) else str(allowed_acms)
+    _allow_r_key = tuple(sorted(allowed_regs)) if isinstance(allowed_regs, (list, tuple, set)) else str(allowed_regs)
+    with _bg_sync_lock:
+        _snap_ts = _bg_sync.get("updated_at", 0)
+    _cache_key = (region_filter, _acm_key, type_filter, from_s, to_s, cmp_from, cmp_to,
+                  _allow_a_key, _allow_r_key, _snap_ts)
+    _nocache = sanitize_text(body.get('nocache','')) == '1'
+    if not _nocache:
+        try:
+            with _analytics_cache_lock:
+                _ent = _analytics_cache.get(_cache_key)
+            if _ent and time.time() - _ent[0] < ANALYTICS_CACHE_TTL_SECONDS:
+                _payload = json.loads(_ent[1])
+                _payload["duration_ms"] = int((time.time() - start) * 1000)
+                _payload["cache_hit"] = True
+                logger.info("analytics_cache_hit", region=region_filter, rows=_payload.get("scanned_rows"),
+                            duration_ms=_payload["duration_ms"])
+                return jsonify(_payload)
+        except Exception as _e:
+            logger.warn("analytics_cache_read_failed", error=str(_e))
+
     stats = run_analytics(all_items, from_dt, to_dt, region_filter, acm_filter, type_filter, allowed_acms, allowed_regs)
     stats["fetch_complete"] = fetch_complete
     stats["stop_reason"]    = stop_reason
@@ -9523,7 +9671,18 @@ def analytics():
     duration_ms = int((time.time() - start) * 1000)
     logger.info("analytics_complete", region=region_filter, acm=acm_filter, rows=stats["scanned_rows"], duration_ms=duration_ms)
     stats["duration_ms"] = duration_ms
-    stats["cache_hit"]   = False  
+    stats["cache_hit"]   = False
+    # v34.11.6: store the serialized payload for the short-TTL cache (see the
+    # probe above). Serialized now so a later cache hit can never alias-mutate
+    # this dict; failures just mean the next request recomputes.
+    try:
+        _blob = json.dumps(stats, default=str)
+        with _analytics_cache_lock:
+            _analytics_cache[_cache_key] = (time.time(), _blob)
+            while len(_analytics_cache) > 16:
+                _analytics_cache.pop(next(iter(_analytics_cache)), None)
+    except Exception as _e:
+        logger.warn("analytics_cache_write_failed", error=str(_e))
 
     return jsonify(stats)
 
