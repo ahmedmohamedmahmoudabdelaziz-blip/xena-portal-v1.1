@@ -30879,7 +30879,7 @@ document.addEventListener('keydown', function(e){
     if(drawer&&drawer.classList.contains('open')) drawer.classList.remove('open');
 });
 
-window.SAM19_BUILD='v34.11.11 freeze-heartbeat+notif-retry 2026-12-06';
+window.SAM19_BUILD='v34.11.12 data-ready-gate+boot-dup-fix 2026-12-06';
 (function(){
 if(window.__sam19)return;window.__sam19=true;
 
@@ -31386,7 +31386,7 @@ html{-webkit-text-size-adjust:100%;text-size-adjust:100%}
    if(method!=='GET'||!/(^|\/\/[^/]+)\/api\//.test(url))return of(input,init);
    let n=0;
    const go=()=>of(input,init).then(r=>{
-     if((r.status===502||r.status===503||r.status===504)&&n<2){n++;return sleep(500*n+250*n*n).then(go);}
+     if((r.status===502||r.status===503||r.status===504)&&n<(r.status===503?5:2)){n++;return sleep(r.status===503?2500:500*n+250*n*n).then(go);}
      return r;
    },e=>{
      if(n<2&&navigator.onLine!==false&&!(init&&init.signal&&init.signal.aborted)){n++;return sleep(500*n+250*n*n).then(go);}

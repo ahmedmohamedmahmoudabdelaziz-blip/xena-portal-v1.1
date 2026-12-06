@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.11.11 freeze-heartbeat+notif-retry 2026-12-06"
+XENA_BUILD = "v34.11.12 data-ready-gate+boot-dup-fix 2026-12-06"
 PROMPT_VERSION = "v34.3.0"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -3689,21 +3689,33 @@ _WARM_GATE_EXEMPT = (
     "/api/auth/", "/api/webhook/feishu",
 )
 
+_HYDRATE_DONE = threading.Event()
+_hyd_thread = None
+_BOOT_STARTED_PID = None
+_warm_503_count = 0
+
+
+def _warm_data_ready():
+    """True once BOTH snapshots are physically in memory."""
+    try:
+        return bool(_bg_sync.get("requests_items")) and bool(_bg_points_sync.get("items"))
+    except Exception:
+        return False
+
+
 def _warm_gate():
-    """v34.11.8 (agreed in the joint review): while the boot hydrate runs,
-    answer 503 + Retry-After: 5 on /api data routes. The frontend proxy
-    shield treats this exactly like a Render proxy 502/503/504 -- "server
-    restarting, retrying..." with a short backoff. Health/auth/webhook
-    routes stay open."""
-    global _BOOT_HYDRATING
+    """v34.11.12: the gate is derived from DATA STATE, not only from a flag.
+    v34.11.8-11 relied on one boolean that the hydrate thread had to clear;
+    live logs showed warm_gate_expired at exactly the full TTL on every boot
+    while the flag-clearing path was provably unreachable-or-dead. Now the
+    gate opens as soon as ANY of these is true: data is in memory, the
+    hydrate thread finished, the hydrate thread is dead, or the TTL passed.
+    While genuinely warming, a request is PARKED (up to 10s) instead of
+    answered 503, so users never see an error for a normal ~8s boot."""
+    global _BOOT_HYDRATING, _warm_503_count
+    if RUNNING_ON_RENDER and _BOOT_STARTED_PID != os.getpid():
+        _start_boot_machinery("first_request")
     if not (RUNNING_ON_RENDER and _BOOT_HYDRATING):
-        return None
-    # TTL: a stuck/slow hydrate must never hold the data routes hostage --
-    # after _WARM_GATE_MAX_SECONDS the gate opens permanently (the routes
-    # then serve via the normal tiers, exactly as pre-v34.11.8).
-    if time.time() - _BOOT_HYDRATING_SINCE > _WARM_GATE_MAX_SECONDS:
-        _BOOT_HYDRATING = False
-        logger.warn("warm_gate_expired", seconds=_WARM_GATE_MAX_SECONDS)
         return None
     path = request.path
     if not path.startswith("/api/"):
@@ -3711,9 +3723,37 @@ def _warm_gate():
     for prefix in _WARM_GATE_EXEMPT:
         if path.startswith(prefix):
             return None
+    _age = time.time() - _BOOT_HYDRATING_SINCE
+    _alive = bool(_hyd_thread is not None and _hyd_thread.is_alive())
+    if _warm_data_ready():
+        _BOOT_HYDRATING = False
+        logger.info("gate_cleared", caller="data_ready", seconds=round(_age, 1))
+        return None
+    if _hyd_thread is not None and not _alive:
+        _BOOT_HYDRATING = False
+        logger.warn("gate_cleared", caller="hydrate_thread_dead", seconds=round(_age, 1),
+                    done=_HYDRATE_DONE.is_set())
+        return None
+    if _age > _WARM_GATE_MAX_SECONDS:
+        _BOOT_HYDRATING = False
+        logger.warn("warm_gate_expired", seconds=_WARM_GATE_MAX_SECONDS,
+                    pid=os.getpid(), boot_pid=_BOOT_STARTED_PID, thread_alive=_alive, done=_HYDRATE_DONE.is_set(),
+                    req_rows=len(_bg_sync.get("requests_items") or []),
+                    pts_rows=len(_bg_points_sync.get("items") or []))
+        return None
+    # park instead of failing: normal hydrate is ~8s
+    _HYDRATE_DONE.wait(timeout=max(0.5, min(10.0, _WARM_GATE_MAX_SECONDS - _age)))
+    if _HYDRATE_DONE.is_set() or _warm_data_ready():
+        return None
+    _warm_503_count += 1
+    if _warm_503_count == 1 or _warm_503_count % 20 == 0:
+        logger.warn("warm_gate_503", n=_warm_503_count, age_s=round(_age, 1),
+                    thread_alive=_alive, flag=bool(_BOOT_HYDRATING),
+                    req_rows=len(_bg_sync.get("requests_items") or []),
+                    pts_rows=len(_bg_points_sync.get("items") or []))
     return jsonify({"ok": False, "success": False, "code": "SERVER_WARMING",
                     "error": "Server is restarting, retry in a few seconds.",
-                    "retry_after": 5}), 503, {"Retry-After": "5"}
+                    "retry_after": 3}), 503, {"Retry-After": "3"}
 
 def _background_sync_requests_table():
     with _bg_sync_lock:
@@ -3835,6 +3875,13 @@ def _store_requests_snapshot(data, generated_at, source, t0, caller="?"):
     _release_memory_to_os()
 
 def _store_points_snapshot(data, generated_at, source, t0, caller="?"):
+    # v34.11.12: unchanged snapshot (same generated_at) = nothing to do.
+    if caller != "hydrate" and generated_at is not None \
+            and _bg_points_sync.get("snapshot_generated_at") == generated_at:
+        with _bg_points_lock:
+            _bg_points_sync["updated_at"] = time.time()
+        logger.info("points_snapshot_store_skip", caller=caller, reason="unchanged")
+        return
     items = list(data) if isinstance(data, list) else []
     now = time.time()
     with _bg_points_lock:
@@ -3842,6 +3889,7 @@ def _store_points_snapshot(data, generated_at, source, t0, caller="?"):
         _bg_points_sync["updated_at"]     = now
         _bg_points_sync["fetch_complete"] = True
         _bg_points_sync["stop_reason"]    = f"remote snapshot ({source})"
+        _bg_points_sync["snapshot_generated_at"] = generated_at
     # v34.11.6: keep the sha cache (see _store_requests_snapshot) -- unchanged
     # points snapshots skip the download/parse on every 900s cycle too.
     # (no code needed -- the entry simply stays in place now)
@@ -3867,6 +3915,7 @@ def _boot_hydrate_from_remote():
     boot). Cleanup is now pressure-gated inside the store helpers, so nothing
     heavy runs on this path at all in the normal case."""
     global _BOOT_DEFER_REQUESTS, _BOOT_DEFER_POINTS, _BOOT_HYDRATING
+    logger.info("hydrate_thread_start", pid=os.getpid(), since_boot_s=round(time.time() - _BOOT_HYDRATING_SINCE, 1))
     try:
         try:
             with _watch_step("boot_hydrate_requests"):
@@ -3892,6 +3941,7 @@ def _boot_hydrate_from_remote():
             logger.warn("boot_hydrate_points_failed", error=str(_e))
     finally:
         _BOOT_HYDRATING = False
+        _HYDRATE_DONE.set()
         # v34.11.11: the boot window's own receipt. warm_gate_expired firing
         # WITHOUT a prior gate_cleared line means the gate really was shut
         # for the full TTL; with one, the expiry line is an old-instance
@@ -3950,10 +4000,10 @@ def _background_sync_loop():
         # the network FIRST (bounded) -- without this, hydrate + both sync
         # loops fire competing GitHub/live fetch storms at every restart
         # (observed live: all three stuck >12 min after the v34.11.8 deploy).
-        _wait = 0
-        while _BOOT_HYDRATING and _wait < 90:
-            time.sleep(2)
-            _wait += 2
+        _HYDRATE_DONE.wait(timeout=90)
+        # v34.11.12: DEFER was read BEFORE hydrate ran, so it was always False.
+        if _BOOT_DEFER_REQUESTS:
+            time.sleep(BACKGROUND_SYNC_INTERVAL)
     while True:
         _background_sync_requests_table()
         time.sleep(BACKGROUND_SYNC_INTERVAL)
@@ -4086,6 +4136,28 @@ def _background_sync_points_table():
         # small (~4.6MB) so 2x the standard budget is generous, but a hung Feishu
         # page walk can no longer pin the sync thread (and its memory) forever.
         # No row cap: partial agency lists would break wallet lookups.
+        # v34.11.12 (Render only): the points table is in the SAME GitHub
+        # snapshot tier as requests, but this sync had no Render branch -- every
+        # 900s it ran a live 12-page Feishu walk + parse + a 4.6MB json.dumps
+        # (built then refused by the Redis size guard) on 0.1 CPU. cron-job.org
+        # history shows 30s health-check timeouts at 00:30, 00:45, 01:05, 01:15
+        # (boot / 900s marks) while nobody used the site. Reload from GitHub
+        # with the sha-skip instead; live fetch stays as the fallback.
+        if RUNNING_ON_RENDER:
+            try:
+                _last_pts = _bg_points_sync.get("updated_at") or 0.0
+                if _last_pts and (time.time() - _last_pts) < 120:
+                    logger.info("points_sync_skip_fresh", age_s=round(time.time() - _last_pts, 1))
+                    return
+                with _watch_step("points_sync_reload"):
+                    _t0 = time.time()
+                    _pd, _pg, _ps = _remote_buildsnap("points.json")
+                    if _pd:
+                        _store_points_snapshot(_pd, _pg, _ps, _t0, caller="sync_cycle")
+                        return
+                    logger.warn("points_sync_remote_miss", source=_ps)
+            except Exception as _e:
+                logger.warn("points_sync_remote_error", error=str(_e))
         with _watch_step("points_sync_live_fetch"):
             items, _keys, complete, reason = fetch_feishu_records(POINTS_TABLE_ID, max_seconds=BACKGROUND_SYNC_FETCH_BUDGET_SECONDS * 2)
         now = time.time()
@@ -4121,10 +4193,12 @@ def _background_sync_points_loop():
         time.sleep(BACKGROUND_SYNC_INTERVAL)
     else:
         # v34.11.9: bounded wait for the boot hydrate (see requests loop).
-        _wait = 0
-        while _BOOT_HYDRATING and _wait < 90:
-            time.sleep(2)
-            _wait += 2
+        _HYDRATE_DONE.wait(timeout=90)
+        # v34.11.12: same stale-flag fix. Previously EVERY boot ran a duplicate
+        # live 12-page Feishu points fetch ~8s after hydrate (the redis
+        # value_too_large warning 40s after boot was its tail) on 0.1 CPU.
+        if _BOOT_DEFER_POINTS:
+            time.sleep(BACKGROUND_SYNC_INTERVAL)
     while True:
         _background_sync_points_table()
         time.sleep(BACKGROUND_SYNC_INTERVAL)
@@ -4451,7 +4525,13 @@ def app_version():
                     "hydrate": bool(_BOOT_DEFER_REQUESTS),
                     "github": bool(XENA_DATA_REPO and XENA_DATA_TOKEN),
                     # v34.11.8: /healthz + warm-gate + memlog fingerprint.
-                    "healthz": True, "warm_gate": True})
+                    "healthz": True, "warm_gate": True,
+                    # v34.11.12: process fingerprint -- if "rows" is 0 while the
+                    # log says the hydrate loaded 21k, hydrate ran in ANOTHER pid.
+                    "pid": os.getpid(), "boot_pid": _BOOT_STARTED_PID,
+                    "hydrating": bool(_BOOT_HYDRATING),
+                    "req_rows": len(_bg_sync.get("requests_items") or []),
+                    "pts_rows": len(_bg_points_sync.get("items") or [])})
 
 @app.route('/api/auth/check-session', methods=['GET'])
 def check_session():
@@ -21208,26 +21288,75 @@ logger.info("boot_flags", build=XENA_BUILD,
             strip_env=(os.environ.get("REQUESTS_SNAPSHOT_STRIP") or None),
             signals={_k: bool(os.environ.get(_k)) for _k in _RENDER_SIGNAL_KEYS},
             github_repo=bool(XENA_DATA_REPO), github_token=bool(XENA_DATA_TOKEN))
-if RUNNING_ON_RENDER or os.environ.get("XENA_BOOT_SYNC", "").strip().lower() in ("1", "true", "yes", "on"):
-    # v34.11.8: NO join -- the import must finish immediately so gunicorn
-    # workers start serving at once (/healthz answers instantly, data routes
-    # 503 via the warm gate until the hydrate thread clears the flag). The
-    # old join(timeout=25) could hold the first requests ~25s at every boot.
-    _BOOT_HYDRATING = True
-    _BOOT_HYDRATING_SINCE = time.time()
-    ensure_watchdog_started()
-    ensure_heartbeat_started()
+_BOOT_SYNC_WANTED = bool(RUNNING_ON_RENDER or os.environ.get("XENA_BOOT_SYNC", "").strip().lower() in ("1", "true", "yes", "on"))
+_boot_start_lock = threading.Lock()
+
+
+def _start_boot_machinery(reason):
+    """v34.11.12 -- ROOT CAUSE of the 60s warm-gate expiry, the "zero rows"
+    health reads and the 512MB OOM kills (proven by the 2026-12-06 00:07 boot
+    log: gate_cleared at 7.4s, yet warm_gate_expired at 60s):
+
+    the boot log prints boot_flags BEFORE gunicorn's "Starting gunicorn" line,
+    i.e. the module was imported in the gunicorn MASTER and the worker was
+    forked afterwards (preload). Threads do not survive fork. The hydrate
+    thread, the sync loops, the watchdog and the heartbeat lived in the
+    MASTER (loading a full ~170MB snapshot nobody serves), while the WORKER
+    that answers requests inherited _BOOT_HYDRATING=True with an EMPTY
+    snapshot and no threads -- so its gate only opened at the TTL, every data
+    request parsed/fetched the table itself (a second full copy: master 170MB +
+    worker 170MB + parse peak = the OOM), and nothing ever refreshed it.
+
+    Fix: nothing starts at import. The threads are started per-PID, lazily on
+    the first request in the serving process (and in an at-fork child hook),
+    with fresh state, so the process that serves is the process that hydrates.
+    """
+    global _BOOT_HYDRATING, _BOOT_HYDRATING_SINCE, _hyd_thread, _BOOT_STARTED_PID
+    global _watch_thread_started, _heartbeat_thread_started
+    global _bg_thread_started, _bg_points_thread_started
+    global _BOOT_DEFER_REQUESTS, _BOOT_DEFER_POINTS
+    if not _BOOT_SYNC_WANTED:
+        return
+    _pid = os.getpid()
+    if _BOOT_STARTED_PID == _pid:
+        return
+    with _boot_start_lock:
+        if _BOOT_STARTED_PID == _pid:
+            return
+        _BOOT_STARTED_PID = _pid
+        # fresh per-process state (a forked child inherits the parent's flags)
+        _BOOT_DEFER_REQUESTS = False
+        _BOOT_DEFER_POINTS = False
+        _watch_thread_started = False
+        _heartbeat_thread_started = False
+        _bg_thread_started = False
+        _bg_points_thread_started = False
+        _HYDRATE_DONE.clear()
+        _BOOT_HYDRATING = True
+        _BOOT_HYDRATING_SINCE = time.time()
+        logger.info("boot_machinery_start", pid=_pid, reason=reason, import_pid=_IMPORT_PID)
+        ensure_watchdog_started()
+        ensure_heartbeat_started()
+        try:
+            _hyd_thread = threading.Thread(target=_boot_hydrate_from_remote, daemon=True)
+            _hyd_thread.start()
+        except Exception:
+            _BOOT_HYDRATING = False
+            _HYDRATE_DONE.set()
+        try:
+            ensure_background_sync_started()
+        except Exception:
+            pass
+        try:
+            ensure_points_sync_started()
+        except Exception:
+            pass
+
+
+_IMPORT_PID = os.getpid()
+if _BOOT_SYNC_WANTED and hasattr(os, "register_at_fork"):
     try:
-        _hyd_thread = threading.Thread(target=_boot_hydrate_from_remote, daemon=True)
-        _hyd_thread.start()
-    except Exception:
-        _BOOT_HYDRATING = False
-    try:
-        ensure_background_sync_started()
-    except Exception:
-        pass
-    try:
-        ensure_points_sync_started()
+        os.register_at_fork(after_in_child=lambda: _start_boot_machinery("fork_child"))
     except Exception:
         pass
 
