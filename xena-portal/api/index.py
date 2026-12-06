@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.11.12 data-ready-gate+boot-dup-fix 2026-12-06"
+XENA_BUILD = "v34.11.12 data-ready-gate+boot-dup-fix+oom-reload-guard 2026-12-06"
 PROMPT_VERSION = "v34.3.0"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -1200,6 +1200,9 @@ def _github_meta():
             pass
     return _github_meta_cache["meta"]
 
+from sys import intern as _sys_intern
+
+
 def _parse_snapshot_data_streaming(text, strip_fields=None):
     """v34.11.6 (Render 512MB OOM fix, Ahmed 2026-12-05: "why still like that"
     with Events showing OOM kills exactly 15 min apart): json.loads() on the
@@ -1255,6 +1258,16 @@ def _parse_snapshot_data_streaming(text, strip_fields=None):
                     if isinstance(f, dict):
                         for sf in strip_fields:
                             f.pop(sf, None)
+                # v34.11.12: intern the keys. Each raw_decode call has a fresh
+                # key memo, so ~21k records x ~30 fields allocate ~630k duplicate
+                # key strings. Interning shares them (measured -28% parsed size
+                # on a synthetic 21k x 30 table) -- lowers the steady heap AND
+                # the reload peak, which is what the OOM kills are made of.
+                if isinstance(rec, dict):
+                    _f2 = rec.get("fields")
+                    if isinstance(_f2, dict):
+                        rec["fields"] = {_sys_intern(k): v for k, v in _f2.items()}
+                    rec = {_sys_intern(k): v for k, v in rec.items()}
                 out.append(rec)
         _disc, idx = dec.raw_decode(text, idx)  # other top-level member (small scalar)
 
@@ -3494,7 +3507,12 @@ def _memory_stats():
     return stats
 
 
-_MEMORY_PRESSURE_FRACTION = 0.75
+# v34.11.12: 0.75 -> 0.0 (release after EVERY snapshot swap). Live 2026-12-06
+# log: gc.collect 0.0s + malloc_trim 0.004s (the stall suspicion was wrong),
+# while the one release that DID fire (15:12, cgroup 417MB) returned anon RSS
+# 334 -> 219MB. Reloads at 373-378MB sat just under the 384MB gate, kept that
+# memory, and the next reload peak (+130-150MB) crossed 512MB = the 14:42 OOM.
+_MEMORY_PRESSURE_FRACTION = 0.0
 
 
 def _freeze_dataset():
@@ -3545,7 +3563,8 @@ def _release_memory_to_os():
                 _t2 = time.time()
                 ctypes.CDLL("libc.so.6").malloc_trim(0)
                 logger.info("memory_release_trim_done",
-                            seconds=round(time.time() - _t2, 3))
+                            seconds=round(time.time() - _t2, 3),
+                            mem=_memory_stats())
             except Exception as _e:
                 logger.warn("memory_release_trim_failed", error=str(_e))
     except Exception as _e:
@@ -3689,6 +3708,36 @@ _WARM_GATE_EXEMPT = (
     "/api/auth/", "/api/webhook/feishu",
 )
 
+_reload_lock = threading.Lock()
+_RELOAD_PEAK_MB = 190.0   # a reload builds a second ~150-180MB copy
+
+
+def _reload_headroom_ok(name):
+    """v34.11.12: never START a snapshot reload that cannot fit. Anonymous RSS
+    (not cgroup_used, which includes reclaimable page cache) + the reload peak
+    must stay under the limit; try a trim first, skip this cycle if still not."""
+    if not RUNNING_ON_RENDER:
+        return True
+    try:
+        m = _memory_stats()
+        lim = m.get("cgroup_limit_mb") or 0.0
+        if not isinstance(lim, (int, float)) or not lim:
+            return True
+        used = m.get("rss_anon_mb") or m.get("rss_mb") or 0.0
+        if used + _RELOAD_PEAK_MB < lim:
+            return True
+        _release_memory_to_os()
+        m = _memory_stats()
+        used = m.get("rss_anon_mb") or m.get("rss_mb") or 0.0
+        if used + _RELOAD_PEAK_MB < lim:
+            return True
+        logger.warn("reload_skipped_low_headroom", table=name,
+                    anon_mb=round(used, 1), limit_mb=lim, need_mb=_RELOAD_PEAK_MB)
+        return False
+    except Exception:
+        return True
+
+
 _HYDRATE_DONE = threading.Event()
 _hyd_thread = None
 _BOOT_STARTED_PID = None
@@ -3780,7 +3829,11 @@ def _background_sync_requests_table():
                     logger.info("requests_sync_skip_fresh",
                                 age_s=round(time.time() - _last_store, 1))
                     return
-                with _watch_step("requests_sync_reload"):
+                with _reload_lock, _watch_step("requests_sync_reload"):
+                    # v34.11.12: ONE big parse at a time (the 15:12 requests +
+                    # points reloads overlapped: anon 334MB) and only with headroom.
+                    if not _reload_headroom_ok("requests"):
+                        return
                     _t0 = time.time()
                     # v34.11.6: streaming strip-parse for the reload (OOM fix).
                     _data, _gen, _src = _remote_buildsnap("requests.json", strip_fields=SNAPSHOT_STRIP)
@@ -4149,7 +4202,9 @@ def _background_sync_points_table():
                 if _last_pts and (time.time() - _last_pts) < 120:
                     logger.info("points_sync_skip_fresh", age_s=round(time.time() - _last_pts, 1))
                     return
-                with _watch_step("points_sync_reload"):
+                with _reload_lock, _watch_step("points_sync_reload"):
+                    if not _reload_headroom_ok("points"):
+                        return
                     _t0 = time.time()
                     _pd, _pg, _ps = _remote_buildsnap("points.json")
                     if _pd:
