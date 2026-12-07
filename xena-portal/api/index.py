@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.11.12 data-ready-gate+boot-dup-fix+oom-reload-guard 2026-12-06"
+XENA_BUILD = "v34.11.13 oom-guard-v2+idle-recycle+slow-req-log 2026-12-07"
 PROMPT_VERSION = "v34.3.0"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -3529,6 +3529,14 @@ def _freeze_dataset():
     _t = time.time()
     try:
         import gc
+        # v34.11.13: collect BEFORE freeze (the original review order). A bare
+        # freeze() moves every tracked object -- including cyclic garbage from
+        # request handling (OCR payloads, tracebacks) -- into the permanent
+        # generation, where the collector can never free it. Repeated every
+        # reload, that is a staircase leak; the 2026-12-07 log shows the
+        # post-trim baseline climbing 252 -> 302MB over two hours.
+        gc.unfreeze()
+        gc.collect()
         gc.freeze()
         logger.info("gc_freeze_done", seconds=round(time.time() - _t, 3))
     except Exception as _e:
@@ -3562,9 +3570,17 @@ def _release_memory_to_os():
                 import ctypes
                 _t2 = time.time()
                 ctypes.CDLL("libc.so.6").malloc_trim(0)
+                _m_after = _memory_stats()
                 logger.info("memory_release_trim_done",
                             seconds=round(time.time() - _t2, 3),
-                            mem=_memory_stats())
+                            mem=_m_after)
+                try:
+                    _lim2 = _m_after.get("cgroup_limit_mb") or 0.0
+                    if isinstance(_lim2, (int, float)) and _lim2 and \
+                            _mem_used_mb(_m_after) + _RELOAD_PEAK_MB >= _lim2 - 10:
+                        _request_recycle("baseline_high_after_trim")
+                except Exception:
+                    pass
             except Exception as _e:
                 logger.warn("memory_release_trim_failed", error=str(_e))
     except Exception as _e:
@@ -3709,13 +3725,100 @@ _WARM_GATE_EXEMPT = (
 )
 
 _reload_lock = threading.Lock()
-_RELOAD_PEAK_MB = 190.0   # a reload builds a second ~150-180MB copy
+# v34.11.13: calibrated from the 2026-12-07 12:54 UTC OOM. Measured reload delta
+# is +138..150MB of anon; cgroup_used also carries ~75MB that is NOT anon RSS
+# (mapped libs, kernel, page cache that is not instantly reclaimable). The v1
+# guard (anon + 190 < 512) let a reload start at anon 302 -> 302+75+150 > 512.
+_RELOAD_PEAK_MB = 160.0
+_NONANON_MB = 75.0
+_RECYCLE_MIN_UPTIME = 600
+_recycle_event = threading.Event()
+_recycler_started_pid = None
+_inflight = 0
+_inflight_lock = threading.Lock()
+
+
+def _mem_used_mb(m):
+    anon = m.get("rss_anon_mb") or m.get("rss_mb") or 0.0
+    cg = m.get("cgroup_used_mb")
+    cg = cg if isinstance(cg, (int, float)) else 0.0
+    return max(cg, anon + _NONANON_MB)
+
+
+def _request_recycle(reason):
+    """Ask the idle-recycler to restart the (single) gunicorn worker."""
+    if not RUNNING_ON_RENDER:
+        return
+    if not _recycle_event.is_set():
+        try:
+            logger.warn("recycle_requested", reason=reason, mem=_memory_stats())
+        except Exception:
+            pass
+        _recycle_event.set()
+
+
+def _under_gunicorn():
+    try:
+        with open("/proc/%d/cmdline" % os.getppid(), "rb") as _f:
+            return b"gunicorn" in _f.read()
+    except Exception:
+        return False
+
+
+def _recycler_loop():
+    """v34.11.13: controlled worker restart BEFORE the OOM killer does it.
+    Python's small-object allocator never hands fragmented arenas back, so the
+    post-trim baseline ratchets up until a reload peak crosses 512MB (killed
+    the box at 13:11/14:42 UTC 12-06 and 12:54 UTC 12-07). When the baseline
+    can no longer fit a reload, wait for a quiet moment (no request in flight)
+    and exit the worker: the gunicorn master respawns it in ~1s and the new one
+    hydrates in ~8s (requests are parked by the warm gate, not failed). Never
+    recycles in the first 10 min of uptime (no restart loops)."""
+    while True:
+        _recycle_event.wait()
+        while time.time() - _BOOT_HYDRATING_SINCE < _RECYCLE_MIN_UPTIME:
+            time.sleep(5)
+        _deadline = time.time() + 600
+        _quiet = 0
+        while time.time() < _deadline and _quiet < 3:
+            time.sleep(0.5)
+            with _inflight_lock:
+                _n = _inflight
+            _quiet = _quiet + 1 if _n == 0 else 0
+        if _quiet < 3:
+            logger.warn("recycle_deferred_busy", waited_s=600)
+            _recycle_event.clear()
+            time.sleep(60)
+            _recycle_event.set()
+            continue
+        if not _under_gunicorn():
+            logger.warn("recycle_skipped_not_gunicorn")
+            _recycle_event.clear()
+            continue
+        try:
+            logger.warn("worker_recycle", mem=_memory_stats(),
+                        uptime_s=round(time.time() - _BOOT_HYDRATING_SINCE))
+            import sys as _sys
+            _sys.stdout.flush()
+            _sys.stderr.flush()
+        except Exception:
+            pass
+        os._exit(0)
+
+
+def _ensure_recycler_started():
+    global _recycler_started_pid
+    if not RUNNING_ON_RENDER:
+        return
+    if _recycler_started_pid != os.getpid():
+        _recycler_started_pid = os.getpid()
+        _recycle_event.clear()
+        threading.Thread(target=_recycler_loop, daemon=True).start()
 
 
 def _reload_headroom_ok(name):
-    """v34.11.12: never START a snapshot reload that cannot fit. Anonymous RSS
-    (not cgroup_used, which includes reclaimable page cache) + the reload peak
-    must stay under the limit; try a trim first, skip this cycle if still not."""
+    """Never START a snapshot reload that cannot fit; otherwise trim first,
+    and if it still cannot fit, skip this cycle AND ask for an idle recycle."""
     if not RUNNING_ON_RENDER:
         return True
     try:
@@ -3723,16 +3826,16 @@ def _reload_headroom_ok(name):
         lim = m.get("cgroup_limit_mb") or 0.0
         if not isinstance(lim, (int, float)) or not lim:
             return True
-        used = m.get("rss_anon_mb") or m.get("rss_mb") or 0.0
-        if used + _RELOAD_PEAK_MB < lim:
+        if _mem_used_mb(m) + _RELOAD_PEAK_MB < lim - 10:
             return True
         _release_memory_to_os()
         m = _memory_stats()
-        used = m.get("rss_anon_mb") or m.get("rss_mb") or 0.0
-        if used + _RELOAD_PEAK_MB < lim:
+        used = _mem_used_mb(m)
+        if used + _RELOAD_PEAK_MB < lim - 10:
             return True
         logger.warn("reload_skipped_low_headroom", table=name,
-                    anon_mb=round(used, 1), limit_mb=lim, need_mb=_RELOAD_PEAK_MB)
+                    used_mb=round(used, 1), limit_mb=lim, need_mb=_RELOAD_PEAK_MB)
+        _request_recycle("low_headroom_" + name)
         return False
     except Exception:
         return True
@@ -3841,8 +3944,15 @@ def _background_sync_requests_table():
                         _store_requests_snapshot(_data, _gen, _src, _t0, caller="sync_cycle")
                         return
                     logger.warn("requests_sync_remote_miss", source=_src)
+                    # v34.11.13: with data already in memory, a GitHub miss must
+                    # NOT fall into the full live walk (45 pages, ~300MB parsed):
+                    # that is an OOM by itself. Keep serving the current copy.
+                    if _bg_sync.get("requests_items"):
+                        return
             except Exception as _e:
                 logger.warn("requests_sync_remote_error", error=str(_e))
+                if _bg_sync.get("requests_items"):
+                    return
         # BUG FIX: this used to call fetch_feishu_records with no from_dt AND no time
         # budget, which means "walk the entire table's history, every single cycle,
         # with no way to stop early" (the early-stop heuristic only kicks in when
@@ -3863,7 +3973,9 @@ def _background_sync_requests_table():
             _bg_sync["updated_at"]      = now
             _bg_sync["fetch_complete"]  = complete
             _bg_sync["stop_reason"]     = reason
-        if REDIS_ENABLED and items:
+        if REDIS_ENABLED and items and not RUNNING_ON_RENDER:
+            # (v34.11.13: never on Render -- json.dumps of the whole table is a
+            # ~100MB string built only to be refused by the 900KB Redis guard.)
             redis_set_json(REDIS_KEY_REQUESTS_SNAPSHOT, {
                 "items": items, "keys": sorted(list(keys)), "updated_at": now,
                 "fetch_complete": complete, "stop_reason": reason,
@@ -4171,7 +4283,7 @@ _bg_points_lock = threading.Lock()
 _bg_points_thread_started = False
 _bg_points_thread_lock = threading.Lock()
 
-def _background_sync_points_table():
+def _background_sync_points_table(kick=False):
     with _bg_points_lock:
         # v26c stuck-flag fix: a Vercel freeze can kill the sync thread
         # mid-flight WITHOUT running the finally below, leaving syncing=True
@@ -4199,18 +4311,27 @@ def _background_sync_points_table():
         if RUNNING_ON_RENDER:
             try:
                 _last_pts = _bg_points_sync.get("updated_at") or 0.0
-                if _last_pts and (time.time() - _last_pts) < 120:
+                if _last_pts and (time.time() - _last_pts) < (60 if kick else 120):
                     logger.info("points_sync_skip_fresh", age_s=round(time.time() - _last_pts, 1))
                     return
-                with _reload_lock, _watch_step("points_sync_reload"):
-                    if not _reload_headroom_ok("points"):
-                        return
-                    _t0 = time.time()
-                    _pd, _pg, _ps = _remote_buildsnap("points.json")
-                    if _pd:
-                        _store_points_snapshot(_pd, _pg, _ps, _t0, caller="sync_cycle")
-                        return
-                    logger.warn("points_sync_remote_miss", source=_ps)
+                # v34.11.13: only the PERIODIC cycle reads the 30-min GitHub
+                # snapshot. A portal WRITE kick (kick=True) needs the new
+                # balances now (v34.11.12 served GitHub data up to 30 min old
+                # right after a charge) -- it goes live, debounced to 60s.
+                if not kick:
+                    with _reload_lock, _watch_step("points_sync_reload"):
+                        if not _reload_headroom_ok("points"):
+                            return
+                        _t0 = time.time()
+                        _pd, _pg, _ps = _remote_buildsnap("points.json")
+                        if _pd:
+                            _store_points_snapshot(_pd, _pg, _ps, _t0, caller="sync_cycle")
+                            return
+                        logger.warn("points_sync_remote_miss", source=_ps)
+                        # keep the current copy (<3h old) instead of a 12-page walk
+                        if _bg_points_sync.get("items") and \
+                                (time.time() - (_bg_points_sync.get("updated_at") or 0)) < 10800:
+                            return
             except Exception as _e:
                 logger.warn("points_sync_remote_error", error=str(_e))
         with _watch_step("points_sync_live_fetch"):
@@ -4221,7 +4342,7 @@ def _background_sync_points_table():
             _bg_points_sync["updated_at"]     = now
             _bg_points_sync["fetch_complete"] = complete
             _bg_points_sync["stop_reason"]    = reason
-        if REDIS_ENABLED and items:
+        if REDIS_ENABLED and items and not RUNNING_ON_RENDER:
             redis_set_json(REDIS_KEY_POINTS_SNAPSHOT, {
                 "items": items, "updated_at": now, "fetch_complete": complete, "stop_reason": reason,
             }, ttl=BACKGROUND_SYNC_MAX_AGE + 300)
@@ -4280,7 +4401,7 @@ def kick_table_resync():
     600s fetch running almost continuously, which is what wedged the box.
     Points stays a full sync (small table, ~12 pages, cheap)."""
     try:
-        threading.Thread(target=_background_sync_points_table, daemon=True).start()
+        threading.Thread(target=_background_sync_points_table, kwargs={"kick": True}, daemon=True).start()
         if RUNNING_ON_RENDER:
             threading.Thread(target=_requests_live_topup, daemon=True).start()
         else:
@@ -4356,6 +4477,46 @@ def _security_headers(resp):
 
 # v34.11.8: warm gate runs FIRST -- during boot warm-up we 503 data routes
 # before the access gate (or anything else) spends work on them.
+def _inflight_enter():
+    global _inflight
+    request.environ["_xena_t0"] = time.time()
+    if RUNNING_ON_RENDER:
+        with _inflight_lock:
+            _inflight += 1
+        request.environ["_xena_counted"] = True
+
+
+def _inflight_exit(_exc=None):
+    global _inflight
+    try:
+        if request.environ.get("_xena_counted"):
+            request.environ["_xena_counted"] = False
+            with _inflight_lock:
+                _inflight -= 1
+    except Exception:
+        pass
+
+
+def _slow_request_log(resp):
+    """v34.11.13: per-request latency was invisible (gunicorn's access log has
+    no duration), so "pull/save got slow" could not be diagnosed from logs.
+    Logs any request over 2.5s: path only (no query string => no tokens)."""
+    try:
+        if RUNNING_ON_RENDER:
+            _t0 = request.environ.get("_xena_t0")
+            if _t0:
+                _ms = int((time.time() - _t0) * 1000)
+                if _ms >= 2500 and request.path != "/healthz":
+                    logger.warn("slow_request", method=request.method, path=request.path,
+                                status=resp.status_code, ms=_ms, inflight=_inflight)
+    except Exception:
+        pass
+    return resp
+
+
+app.before_request(_inflight_enter)
+app.teardown_request(_inflight_exit)
+app.after_request(_slow_request_log)
 app.before_request(_warm_gate)
 
 # Phase 51: blanket access gate — runs on every /api request (see the
@@ -21392,6 +21553,7 @@ def _start_boot_machinery(reason):
         logger.info("boot_machinery_start", pid=_pid, reason=reason, import_pid=_IMPORT_PID)
         ensure_watchdog_started()
         ensure_heartbeat_started()
+        _ensure_recycler_started()
         try:
             _hyd_thread = threading.Thread(target=_boot_hydrate_from_remote, daemon=True)
             _hyd_thread.start()
