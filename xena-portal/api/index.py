@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.11.13 oom-guard-v2+idle-recycle+slow-req-log 2026-12-07"
+XENA_BUILD = "v34.11.15 scan-refresh-bg+cheap-health 2026-12-08"
 PROMPT_VERSION = "v34.3.0"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -3806,6 +3806,49 @@ def _recycler_loop():
         os._exit(0)
 
 
+_feishu_ping_started_pid = None
+
+
+def _feishu_ping_loop():
+    """v34.11.14: every 25s one cheap authenticated GET on the shared
+    feishu_session. (a) keeps a warm TLS connection in the pool so a user's
+    pull/save does not pay a fresh cross-border handshake, (b) measures the
+    link: logs feishu_ping_slow when a ping takes >1.5s and a plain
+    feishu_ping every ~10 min. If pings are fast while user calls are slow the
+    cost is in the request, not the link."""
+    _n = 0
+    while True:
+        time.sleep(25)
+        try:
+            if MOCK_MODE:
+                continue
+            _tat = get_tenant_access_token()
+            _t = time.monotonic()
+            _r = feishu_session.get(
+                f"https://open.feishu.cn/open-apis/bitable/v1/apps/{BASE_ID}",
+                headers={"Authorization": f"Bearer {_tat}"}, timeout=8)
+            _ms = int((time.monotonic() - _t) * 1000)
+            _n += 1
+            if _ms > 1500 or _r.status_code != 200:
+                logger.warn("feishu_ping_slow", ms=_ms, status=_r.status_code)
+            elif _n % 24 == 0:
+                logger.info("feishu_ping", ms=_ms)
+        except Exception as _e:
+            try:
+                logger.warn("feishu_ping_failed", error=str(_e)[:120])
+            except Exception:
+                pass
+
+
+def _ensure_feishu_ping_started():
+    global _feishu_ping_started_pid
+    if not RUNNING_ON_RENDER:
+        return
+    if _feishu_ping_started_pid != os.getpid():
+        _feishu_ping_started_pid = os.getpid()
+        threading.Thread(target=_feishu_ping_loop, daemon=True).start()
+
+
 def _ensure_recycler_started():
     global _recycler_started_pid
     if not RUNNING_ON_RENDER:
@@ -4507,8 +4550,15 @@ def _slow_request_log(resp):
             if _t0:
                 _ms = int((time.time() - _t0) * 1000)
                 if _ms >= 2500 and request.path != "/healthz":
+                    _tm = None
+                    try:
+                        if resp.is_json and resp.content_length and resp.content_length < 200000:
+                            _tm = (resp.get_json(silent=True) or {}).get("_timing")
+                    except Exception:
+                        _tm = None
                     logger.warn("slow_request", method=request.method, path=request.path,
-                                status=resp.status_code, ms=_ms, inflight=_inflight)
+                                status=resp.status_code, ms=_ms, inflight=_inflight,
+                                timing=_tm)
     except Exception:
         pass
     return resp
@@ -12259,7 +12309,8 @@ def health():
     # guess. Open endpoint, one Feishu call per view; skipped under MOCK_MODE
     # so test suites stay hermetic.
     probe_ms, probe_err = None, None
-    if not MOCK_MODE:
+    _deep = request.args.get("deep") == "1"  # v34.11.15: cron pings stay cheap
+    if not MOCK_MODE and _deep:
         _pt = time.monotonic()
         try:
             _ptat = get_tenant_access_token()
@@ -12287,7 +12338,7 @@ def health():
     # read only replaces the classic one if this comes back true.
     record_get_ms = record_get_err = record_batch_ms = record_batch_err = None
     record_batch_has_mtime = None
-    if not MOCK_MODE and probe_err is None and _ptat:
+    if not MOCK_MODE and _deep and probe_err is None and _ptat:
         try:
             with _bg_sync_lock:
                 _rid = (_bg_sync["requests_items"][0].get("record_id")
@@ -12689,7 +12740,7 @@ def _scan_refresh_local(token):
         fresh = redis_get_json(COMMENTS_SCAN_CACHE_KEY)
         if isinstance(fresh, dict) and "items" in fresh:
             return fresh, None
-    return _fetch_all_comments(token, force=True)
+    return {"items": [], "truncated": False, "ts": 0}, None  # v34.11.15: never stampede
 
 def _scan_refresh(token):
     """Refresh the shared scan, de-duplicated across concurrent requests and
@@ -14425,6 +14476,34 @@ def comments_scan_refresh():
                 "success": True, "skipped": "auto_gap",
                 "ts": int(cached.get("ts") or 0) if isinstance(cached, dict) else 0,
                 "stale": _scan_is_stale(cached) if isinstance(cached, dict) else True})
+    if not force and RUNNING_ON_RENDER:
+        # v34.11.15: automatic (stale-driven) refresh no longer pins a request
+        # thread for minutes on the 0.1-CPU / slow-Feishu-link instance. Run it
+        # in one daemon thread (single-flight) and answer at once; the client
+        # re-pulls on its own schedule. Render-only: a Vercel serverless
+        # instance freezes after the response, so a daemon thread would claim
+        # the 30-min auto gap and die mid-scan -- Vercel keeps the old
+        # synchronous path (60s function budget, CHAIN_BUDGET_S=45 inside).
+        def _bg_scan(tk):
+            if not _SCAN_LOCAL_LOCK.acquire(blocking=False):
+                return
+            try:
+                _scan_chain(tk)
+                try: redis_set_json(SCAN_AUTO_TS_KEY, time.time())
+                except Exception: pass
+            except Exception as e:
+                _bg_error("scan_bg", e)
+            finally:
+                _SCAN_LOCAL_LOCK.release()
+        try:
+            redis_set_json(SCAN_AUTO_TS_KEY, time.time())  # claim the gap now
+        except Exception:
+            pass
+        threading.Thread(target=_bg_scan, args=(token,), daemon=True, name="scan-bg").start()
+        cached = redis_get_json(COMMENTS_SCAN_CACHE_KEY)
+        return jsonify({"success": True, "started": True,
+                        "ts": int(cached.get("ts") or 0) if isinstance(cached, dict) else 0,
+                        "stale": _scan_is_stale(cached) if isinstance(cached, dict) else True})
     scan, scan_err = _scan_refresh(token)
     if scan is None and uat:
         scan, scan_err = _scan_refresh(get_tenant_access_token())
@@ -21554,6 +21633,7 @@ def _start_boot_machinery(reason):
         ensure_watchdog_started()
         ensure_heartbeat_started()
         _ensure_recycler_started()
+        _ensure_feishu_ping_started()
         try:
             _hyd_thread = threading.Thread(target=_boot_hydrate_from_remote, daemon=True)
             _hyd_thread.start()
