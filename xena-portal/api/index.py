@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.11.16 sweep-skip-on-contact-batch 2026-12-10"
+XENA_BUILD = "v34.11.17 pull-save-speed 2026-12-10"
 PROMPT_VERSION = "v34.3.0"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -7022,9 +7022,14 @@ def update_request():
             # v26g: lite mtime read first (batch_get, 1 column + mtime) --
             # this leg was 6.78s as a full-record GET on Ahmed's own probe.
             # None on any doubt -> classic GET below, same fail-open contract.
+            # v34.11.17: the Dec 9 slow-request log shows this leg repeatedly
+            # costing 6.2-6.7s = the FIRST attempt dying at the 6s ceiling
+            # (stale pooled connection) + a sub-second retry on a fresh one.
+            # Cutting the first ceiling to 4s (retry 8s) turns that pattern into ~5s;
+            # the healthy path (~1-2s) and the fail-open contract are unchanged.
             _lite = _record_lite_get(REQUESTS_TABLE_ID, record_id, ["Numbering"],
                                      {"Authorization": f"Bearer {tat}"},
-                                     need_mtime=True, timeout=6, tries=2, retry_timeouts=[8])
+                                     need_mtime=True, timeout=4, tries=2, retry_timeouts=[8])
             if _lite is not None:
                 sheet_mtime = int(_lite.get("last_modified_time") or 0)
             else:
@@ -12186,6 +12191,27 @@ def _pull_snapshot_warm():
         pass
     return None
 
+# v34.11.17 (pull speed, Ahmed): the Pull My Ticket search fetched EVERY column
+# of 100 "In Progress" rows (no projection) -- 2.8-3.2s on every click in the
+# Dec 9 slow-request log, because Feishu computes the fat Formula/Lookup/Link
+# columns server-side for all 100 rows (the BD Nickname2 lookup blob alone is
+# ~35% of a row's bytes) before the payload crosses the border. None of the 12
+# columns below is ever read from the pull response: not by
+# build_ticket_payload, not by the workspace (they sit in its
+# TICKET_INTERNAL_FIELDS hide-list and appear nowhere else in index.html), not
+# by any audit path. Projecting them out is the SAME search returning the SAME
+# rows -- just without paying for dead columns. The projection is derived from
+# the live schema cache (get_table_schema, warm after boot), so a renamed
+# column can never poison it; a 1254045 rejection retries without the
+# projection (full fetch = the old behavior). raw_text, Duplicated Check, all
+# attachment columns and every ticket field stay in.
+PULL_SEARCH_DROP_FIELDS = frozenset({
+    "BD Nickname2", "Webhook Lookup", "Parent items",
+    "Bot Message", "Bot Title", "Bot Color",
+    "Record ID Text", "Cleaned User ID", "Match ID",
+    "Handle Time (Seconds)", "time of the requests", "Ticket Details",
+})
+
 @app.route('/api/tickets/pull-assigned', methods=['GET'])
 @rate_limit(*RATE_LIMIT_RECORDS)
 def pull_assigned_ticket():
@@ -12208,7 +12234,7 @@ def pull_assigned_ticket():
     search_url = f"https://open.feishu.cn/open-apis/bitable/v1/apps/{BASE_ID}/tables/{REQUESTS_TABLE_ID}/records/search?automatic_fields=true"
     headers = {"Authorization": f"Bearer {tat}", "Content-Type": "application/json"}
 
-    def _search(status_field):
+    def _search(status_field, projection=None):
         payload = {
             "page_size": 100,
             "filter": {
@@ -12219,6 +12245,10 @@ def pull_assigned_ticket():
             },
             "sort": [{"field_name": "Numbering", "desc": True}],
         }
+        # v34.11.17: projected search -- same filter/sort/page, Feishu only
+        # computes + returns the columns the pull consumes. None = full fetch.
+        if projection:
+            payload["field_names"] = projection
         # v24 (speed): ride the shared keep-alive feishu_session instead of a
         # fresh Session per pull -- a brand-new session paid a full cross-border
         # TCP+TLS handshake (Vercel -> Feishu CN) on EVERY Pull My Ticket click.
@@ -12237,11 +12267,28 @@ def pull_assigned_ticket():
     # is always pullable. (_pull_snapshot_warm stays in the file -- nothing
     # calls it anymore.)
     try:
-        resp = _search("Request Status")
+        _ps_t0 = time.monotonic()
+        _projection = None
+        try:
+            _schema = get_table_schema(REQUESTS_TABLE_ID, tat, BASE_ID)
+            if _schema:
+                _projection = sorted(f for f in _schema if f not in PULL_SEARCH_DROP_FIELDS)
+        except Exception:
+            _projection = None  # schema cache cold -> full fetch, old behavior
+        resp = _search("Request Status", _projection)
         data = resp.json()
-        if data.get("code") == 1254045:
-            resp = _search("Status")
+        if data.get("code") == 1254045 and _projection:
+            # a projected column was rejected (stale schema cache) -> full fetch
+            resp = _search("Request Status")
             data = resp.json()
+        if data.get("code") == 1254045:
+            resp = _search("Status", _projection)
+            data = resp.json()
+            if data.get("code") == 1254045 and _projection:
+                resp = _search("Status")
+                data = resp.json()
+        logger.info("pull_search", ms=int((time.monotonic() - _ps_t0) * 1000),
+                    projected=bool(_projection), code=data.get("code"))
         if data.get("code") == 0:
             items = data.get("data", {}).get("items", [])
             filtered_items = []
