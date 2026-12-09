@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.11.15 scan-refresh-bg+cheap-health 2026-12-08"
+XENA_BUILD = "v34.11.16 sweep-skip-on-contact-batch 2026-12-10"
 PROMPT_VERSION = "v34.3.0"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -13746,6 +13746,39 @@ def _directory_resolve_masked(masked, uat, found):
             found[oid] = {"name": m["name"], "avatar": m.get("avatar") or ""}
             still.discard(oid)
 
+# v34.11.16: contact-batch health marker. Ahmed got the app its
+# contact:user.base:readonly scope (2026-12-09, tenant + user token) -- the
+# batch leg in _resolve_comment_names now succeeds. Once it has PROVEN to
+# resolve at least one real user, the full-table person sweep is redundant:
+# names come from the contact API in one call per 50 ids, so walking 21.5k
+# records with a Redis round-trip per person entry (the Dec 8 thread-
+# starvation root cause) is pure waste. The sweep stays as the fallback:
+# if the scope is ever revoked / the app's contact visibility range hides
+# everyone (batch returns code:0 with zero items), the marker never gets
+# set and the sweep keeps running exactly as before.
+CONTACT_BATCH_OK_KEY = "xena:contact_batch_ok"
+CONTACT_BATCH_OK_TTL = 6 * 3600
+_CONTACT_BATCH_OK_TS = [0.0]
+
+def _contact_batch_mark_ok():
+    _CONTACT_BATCH_OK_TS[0] = time.time()
+    try:
+        redis_set_json(CONTACT_BATCH_OK_KEY, {"ts": time.time()}, ttl=CONTACT_BATCH_OK_TTL)
+    except Exception:
+        pass
+
+def _contact_batch_healthy():
+    if time.time() - _CONTACT_BATCH_OK_TS[0] < CONTACT_BATCH_OK_TTL:
+        return True
+    try:
+        v = redis_get_json(CONTACT_BATCH_OK_KEY)
+        if isinstance(v, dict) and v.get("ts"):
+            _CONTACT_BATCH_OK_TS[0] = float(v["ts"])
+            return True
+    except Exception:
+        pass
+    return False
+
 def _sweep_step(token):
     """One incremental slice of the full-table person sweep (Phase 11.4 —
     Ahmed: "i want it work for all people"). The Grand Table's own records
@@ -13758,6 +13791,10 @@ def _sweep_step(token):
     Redis), so no single request pays more than a couple of seconds; once a
     pass completes it re-arms after SWEEP_REARM_TTL. Runs on the tenant
     token — no UAT needed. Returns True if this call actually swept pages."""
+    if _contact_batch_healthy():
+        # v34.11.16: names resolve via the contact batch API now -- skip the
+        # whole-table sweep (and its per-person Redis round-trips) entirely.
+        return False
     now = time.time()
     try:
         st = redis_get_json(SWEEP_KEY)
@@ -13948,6 +13985,11 @@ def _resolve_comment_names(user_ids, token, uat=None, allow_sweep=False, force_l
                     found[oid] = {"name": nm, "avatar": av}
                     redis_set_json(f"xena:uname:{oid}", {"name": nm, "avatar": av}, ttl=COMMENT_NAME_TTL)
                     chunk_resolved += 1
+            if chunk_resolved:
+                # v34.11.16: proof the contact scope works on THIS token --
+                # code:0 alone is not enough (a hidden-visibility range
+                # returns code:0 with zero items). Arms the sweep-skip.
+                _contact_batch_mark_ok()
             # Phase 11.6 (Ahmed's scope-check: TAT returned code:0 but ZERO
             # users — the app's 通讯录授权范围 hides those employees): a code:0
             # with an empty/partial items list is NOT an answer. Only stop
