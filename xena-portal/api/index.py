@@ -38,8 +38,8 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.12.0 portal-ai-revive 2026-12-14"
-PROMPT_VERSION = "v34.12.0"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
+XENA_BUILD = "v34.12.1 ai-level-ui+chat-redesign 2026-12-14"
+PROMPT_VERSION = "v34.12.1"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
 REQUESTS_TABLE_ID = "tblFMYa3dP3Ciu0V"
@@ -5122,6 +5122,11 @@ def manage_users():
                           # needing a new Feishu table. The frontend splits these out
                           # from real agent rows using this flag.
                           "is_role": display_email.startswith("__ROLE__::"),
+                          # v34.12.1 (Ahmed): the AI access level + request-type
+                          # scope ride the same row so Manage Agents can render
+                          # and edit them (columns created for v34.12.0).
+                          "ai_level": extract_field_text(get_field_local(fields, "AI Level")),
+                          "ai_request_types": extract_field_text(get_field_local(fields, "AI Request Types")),
                           **_v331_row_feature_fields(fields, display_email, _role_adj_get)})
         # Phase 10.27 (Ahmed): presence rides INSIDE this same response (zero
         # extra requests) -- one Redis HGETALL for everyone, keyed by the
@@ -5163,6 +5168,16 @@ def manage_users():
                           
         payload_fields = {"Email":email_to_check,"Modules":data.get("modules",""),
                           "ACMs":acms_formatted,"Regions":regs_formatted}
+        # v34.12.1 (Ahmed): AI access level + request types ride the SAME Manage
+        # Agents save. Only written when the keys are present -- role-preset
+        # saves and older clients never clobber these columns. Empty level clears
+        # the select back to the kb_only default.
+        if "ai_level" in data or "ai_request_types" in data:
+            _ai_lvl = sanitize_text(str(data.get("ai_level") or ""), 20).lower()
+            if _ai_lvl not in ("", "kb_only", "scoped", "full"):
+                return jsonify({"success": False, "error": "Invalid AI Level (use kb_only, scoped or full)."}), 400
+            payload_fields["AI Level"] = _ai_lvl
+            payload_fields["AI Request Types"] = sanitize_text(str(data.get("ai_request_types") or ""), 200)
         
         payload = {"fields": payload_fields}
         existing_record_id = None

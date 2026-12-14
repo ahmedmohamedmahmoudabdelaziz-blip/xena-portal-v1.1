@@ -5029,6 +5029,22 @@ html{background:var(--bg);min-height:100%}
                             </div>
                             <label class="switch"><input type="checkbox" id="mod_ai"><span class="slider"></span></label>
                         </div>
+                        <!-- v34.12.1 (Ahmed): the AI access LEVEL lives here in Manage
+                             Agents (was only editable in the Feishu Access table). Shown
+                             while the AI Assistant toggle is ON; empty level = kb_only. -->
+                        <div id="aiLevelRow" style="display:none;margin:-6px 0 10px;padding:10px 12px;border:1px dashed var(--border);border-radius:10px;gap:10px;align-items:center;flex-wrap:wrap">
+                            <label style="font-size:.8rem;color:var(--text-muted);display:flex;align-items:center;gap:8px">AI Level
+                                <select id="aiLevelSelect" style="background:var(--surface-inset,#171d2a);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:5px 8px;font-size:.82rem">
+                                    <option value="kb_only">KB only (default)</option>
+                                    <option value="scoped">Scoped (their regions/ACMs/types)</option>
+                                    <option value="full">Full (all live data)</option>
+                                </select>
+                            </label>
+                            <span id="aiRtypesWrap" style="display:none;flex:1;min-width:220px">
+                                <input type="text" id="aiRequestTypes" placeholder="Request types for scoped, comma-separated (e.g. Hunting, Agency Points)" style="width:100%;background:var(--surface-inset,#171d2a);color:var(--text);border:1px solid var(--border);border-radius:8px;padding:6px 9px;font-size:.82rem">
+                            </span>
+                            <span style="font-size:.72rem;color:var(--text-muted)">KB only = no live ticket data · Scoped = filtered to the member's own Regions/ACMs + these types · Full = everything</span>
+                        </div>
                         </div>
                         <!-- v33.1 (Ahmed): ✨ Special Features — ONE master toggle per feature
                              group, same switch-card style as 🎭 Audition Access. ON grants the
@@ -11340,6 +11356,26 @@ function sfCollectChanges() {
 // Render once at startup — the grid lives in the static Access form markup.
 document.addEventListener('DOMContentLoaded', sfRenderToggles);
 
+
+// v34.12.1 (Ahmed): show/hide the AI Level row with the AI Assistant toggle,
+// and the request-types input only for Scoped.
+function xaAiLevelSync(){
+    const on = document.getElementById('mod_ai')?.checked;
+    const row = document.getElementById('aiLevelRow');
+    if (row) row.style.display = on ? 'flex' : 'none';
+    const lvl = document.getElementById('aiLevelSelect')?.value || 'kb_only';
+    const w = document.getElementById('aiRtypesWrap');
+    if (w) w.style.display = (on && lvl === 'scoped') ? 'block' : 'none';
+}
+document.addEventListener('DOMContentLoaded', () => {
+    document.getElementById('mod_ai')?.addEventListener('change', xaAiLevelSync);
+    document.getElementById('aiLevelSelect')?.addEventListener('change', xaAiLevelSync);
+});
+function xaAiLevelReset(){
+    const sel = document.getElementById('aiLevelSelect'); if (sel) sel.value = 'kb_only';
+    const rt = document.getElementById('aiRequestTypes'); if (rt) rt.value = '';
+    xaAiLevelSync();
+}
 function applyConfigToForm(modulesStr, acmsRaw, regRaw) {
     const m = (modulesStr || '').toLowerCase();
 
@@ -11376,6 +11412,7 @@ function applyConfigToForm(modulesStr, acmsRaw, regRaw) {
     // v34.1.9: AI Assistant is toggle-ONLY too -- NO admin auto-check, same as bind.
     const aiCb=document.getElementById('mod_ai');
     if (aiCb) aiCb.checked = m.split(',').map(s=>s.trim()).includes('ai');
+    xaAiLevelSync();
 
     document.getElementById('modAdmin').checked=m.includes('admin');
 
@@ -11399,6 +11436,12 @@ function editAgent(email,modulesStr,acmsRaw,regRaw) {
     // resolved feature keys (rides the same /api/admin/users payload).
     const _sfU = (latestAdminUsers || []).find(u => String(u.email || u.person || '') === String(email));
     sfSetStateFromEffective(_sfU ? _sfU.feature_effective : null);
+    // v34.12.1: prefill the AI Level + request types from the same row payload.
+    const _lvlEl = document.getElementById('aiLevelSelect');
+    if (_lvlEl) _lvlEl.value = (_sfU && _sfU.ai_level) || 'kb_only';
+    const _rtEl = document.getElementById('aiRequestTypes');
+    if (_rtEl) _rtEl.value = (_sfU && _sfU.ai_request_types) || '';
+    xaAiLevelSync();
     document.getElementById('adminBtnSubmit').innerText='💾 Save Configuration';
     openInTab('admin-agents');
     setTimeout(()=>document.getElementById('newAgentEmail').focus(),120);
@@ -13366,7 +13409,7 @@ function resetAgentForm() {
     document.getElementById('modAdmin').checked = false;
     // Phase 10.13.1/10.14: these three live in admin-toggle switches now (not
     // inside .sub-opt-lbl), so the generic clear below doesn't reach them.
-    ['mod_audition_access','mod_preview_access','mod_export_data','mod_audition_status','mod_comments','mod_bind','mod_ai'].forEach(id => { const el = document.getElementById(id); if (el) el.checked = false; });
+    ['mod_audition_access','mod_preview_access','mod_export_data','mod_audition_status','mod_comments','mod_bind','mod_ai'].forEach(id => { const el = document.getElementById(id); if (el) el.checked = false; }); xaAiLevelReset();
     document.querySelectorAll('#pg-admin-agents .sub-opt-lbl input[type=checkbox]').forEach(cb => cb.checked = false);
     initPills();
     sfReset(); // v33.1
@@ -13570,6 +13613,12 @@ async function addAgent() {
     let successCount = 0, failures = [];
     for (const identity of identities) {
         const payload = { email: identity, modules: modules.join(', '), acms: commonAcms, regions: commonRegions };
+        // v34.12.1: AI Level + request types ride the same save (only when the
+        // AI Assistant toggle is ON, so untouched rows keep their columns).
+        if (document.getElementById('mod_ai')?.checked) {
+            payload.ai_level = document.getElementById('aiLevelSelect')?.value || 'kb_only';
+            payload.ai_request_types = document.getElementById('aiRequestTypes')?.value || '';
+        }
         if (Object.keys(sfChanges).length) payload.feature_changes = sfChanges; // v33.1
         try {
             const res=await fetch('/api/admin/users',{method:'POST',headers:{'Content-Type':'application/json','X-User-Name':loggedUser,'X-User-Email':loggedEmail},body:JSON.stringify(payload)});
@@ -13588,7 +13637,7 @@ async function addAgent() {
         ToastManager.show(identities.length > 1 ? `${successCount} agents saved successfully.` : 'Agent saved successfully.', 'success');
         document.getElementById('newAgentEmail').value='';
         document.getElementById('modAdmin').checked=false;
-        ['mod_audition_access','mod_preview_access','mod_export_data','mod_audition_status','mod_comments','mod_bind','mod_ai'].forEach(id => { const el = document.getElementById(id); if (el) el.checked = false; });
+        ['mod_audition_access','mod_preview_access','mod_export_data','mod_audition_status','mod_comments','mod_bind','mod_ai'].forEach(id => { const el = document.getElementById(id); if (el) el.checked = false; }); xaAiLevelReset();
         initPills();
         sfReset(); // v33.1: clear the master toggles with the rest of the form
     }
@@ -30879,7 +30928,7 @@ document.addEventListener('keydown', function(e){
     if(drawer&&drawer.classList.contains('open')) drawer.classList.remove('open');
 });
 
-window.SAM19_BUILD='v34.12.0 portal-ai-revive 2026-12-14';
+window.SAM19_BUILD='v34.12.1 ai-level-ui+chat-redesign 2026-12-14';
 (function(){
 if(window.__sam19)return;window.__sam19=true;
 
@@ -33115,6 +33164,113 @@ h3.xaH{font-size:17px}h4.xaH{font-size:15.5px}h5.xaH,h6.xaH{font-size:14px;color
   #xaChatPanel.xaPageMode #xaSide{display:none}
   #xaChatPanel.xaPageMode.evOn #xaEvidence{display:none}
 }
+/* ===== v34.12.1 (Ahmed's 9-point redesign, comment 7718953481947581679) =====
+   One radius system (panel 20 / cards 14 / buttons 10 / pills 999), floating
+   hairline panel with soft shadow + faint radial glow (the bright cyan top
+   border is retired), equal quick cards with tinted 36px icon tiles + hover
+   lift + arrow, rounded persona track with raised filled active pill,
+   circular gradient-ring avatar, 34px pill chips right under the cards,
+   floating 56px composer with focus ring + circular gradient send + ghost
+   slash/mic, sidebar accent-bar active items, 8px spacing grid. Additive
+   block -- source order + specificity override every earlier layer above. */
+#xaChatRoot{--r-panel:20px;--r-card:14px;--r-btn:10px;--r-pill:999px;
+  --xline:rgba(255,255,255,.08);--xglow:rgba(45,212,240,.10)}
+[data-theme="light"] #xaChatRoot{--xline:rgba(15,23,42,.14);--xglow:rgba(56,189,248,.16)}
+/* 2 -- floating panel */
+#xaChatPanel{left:16px;bottom:16px;border-radius:var(--r-panel);
+  border:1px solid var(--xline);
+  box-shadow:0 24px 60px -12px rgba(0,0,0,.5);
+  background:radial-gradient(130% 90% at 75% -10%,var(--xglow),transparent 55%),var(--xa-bg)}
+[data-theme="light"] #xaChatPanel{box-shadow:0 18px 50px -14px rgba(36,49,63,.28)}
+#xaChatPanel.xaPageMode{border-radius:var(--r-panel);
+  box-shadow:0 24px 60px -12px rgba(0,0,0,.5)}
+#xaChatPanel.xaPageMode::before{height:1px;opacity:1;background:var(--xline)}
+/* 3 -- quick-action cards */
+#xaChatPanel .xaStarterGrid{gap:12px}
+#xaChatPanel .xaStarter{display:flex;align-items:center;gap:12px;min-height:68px;
+  padding:16px;border-radius:var(--r-card);border:1px solid var(--xline);
+  background:var(--xa-bg2);font-size:13.5px;
+  transition:transform .18s ease,border-color .18s ease,box-shadow .18s ease}
+#xaChatPanel .xaStarter:hover{transform:translateY(-2px);border-color:rgba(56,189,248,.45);
+  box-shadow:0 10px 24px -12px rgba(0,0,0,.5)}
+#xaChatPanel .xaStarter::after{content:"\2192";margin-left:auto;flex:none;
+  opacity:0;transform:translateX(-4px);color:var(--xa-ac);font-size:15px;
+  transition:opacity .18s ease,transform .18s ease}
+#xaChatPanel .xaStarter:hover::after{opacity:1;transform:translateX(0)}
+#xaChatPanel .xaStarter .xaStarterIco{width:36px;height:36px;flex:none;margin:0;
+  border-radius:var(--r-btn);display:grid;place-items:center;font-size:17px;
+  background:rgba(56,189,248,.12);color:#38bdf8}
+#xaChatPanel .xaStarter:nth-of-type(2) .xaStarterIco{background:rgba(167,139,250,.13);color:#a78bfa}
+#xaChatPanel .xaStarter:nth-of-type(3) .xaStarterIco{background:rgba(52,211,153,.13);color:#34d399}
+#xaChatPanel .xaStarter:nth-of-type(4) .xaStarterIco{background:rgba(245,158,11,.14);color:#f59e0b}
+/* 4 -- persona track */
+#xaChatPanel .xaPersonaSeg,#xaChatPanel.xaPageMode .xaPersonaSeg{
+  display:inline-flex;padding:4px;gap:2px;border-radius:12px;flex:none;width:max-content;
+  border:1px solid var(--xline);background:var(--xa-ink)}
+#xaChatPanel .xaPersonaSeg button,#xaChatPanel.xaPageMode .xaPersonaSeg button{
+  flex:1 1 0;min-width:0;height:34px;padding:0 18px;border-radius:10px;border:0;
+  background:transparent;color:var(--xa-muted);font-size:13px;font-weight:600;font-family:inherit;
+  cursor:pointer;white-space:nowrap;
+  transition:background .18s ease,transform .18s ease,box-shadow .18s ease}
+#xaChatPanel .xaPersonaSeg button:hover,#xaChatPanel.xaPageMode .xaPersonaSeg button:hover{
+  background:var(--xa-bg2);color:var(--xa-text)}
+#xaChatPanel .xaPersonaSeg button.on,
+#xaChatPanel.xaPageMode .xaPersonaSeg button.on,
+#xaChatPanel.xaPageMode .xaPersonaSeg button[aria-pressed="true"]{
+  background:var(--xac-grad,linear-gradient(135deg,#2dd4f0,#6d8dff));color:#06121c;
+  transform:translateY(-1px);box-shadow:0 6px 18px -6px rgba(45,212,240,.55)}
+/* avatar: circle with soft gradient ring (was a rounded square in page mode) */
+#xaChatPanel .xaAv,#xaChatPanel.xaPageMode .xaAv{border-radius:50%;
+  background:var(--xac-grad,linear-gradient(135deg,#2dd4f0,#6d8dff));color:#06121c;font-weight:800;
+  box-shadow:0 0 0 2px rgba(45,212,240,.30),0 8px 18px -6px rgba(45,212,240,.55)}
+/* 5 -- chips: 34px pills; on the start screen they sit right under the cards
+   (.xaEmptyChips lives inside the empty block) and the composer-side row
+   hides while the start screen is up */
+#xaChatPanel .xaChip{height:34px;padding:0 14px;border-radius:var(--r-pill);
+  border:1px solid var(--xline);background:transparent;font-size:13px;
+  display:inline-flex;align-items:center;transition:border-color .18s ease,color .18s ease}
+#xaChatPanel .xaChip:hover{border-color:rgba(56,189,248,.5);color:var(--xa-ac)}
+#xaChatPanel .xaEmptyChips{display:flex;flex-wrap:wrap;gap:8px;margin-top:16px}
+#xaChatMsgs:has(.xaEmpty) ~ #xaChatChips{display:none}
+/* 6 -- composer */
+#xaChatPanel .xaChatFoot{padding:12px 16px 16px;gap:8px;background:transparent;border-top:0}
+#xaChatPanel.xaPageMode .xaChatFoot{padding:16px 24px}
+#xaChatPanel #xaChatInput{min-height:56px;border-radius:16px;background:var(--xa-ink);
+  border:1px solid var(--xline);padding:14px 18px;font-size:14.5px;line-height:1.4;
+  transition:border-color .18s ease,box-shadow .18s ease}
+#xaChatPanel #xaChatInput:focus{border-color:rgba(56,189,248,.55);
+  box-shadow:0 0 0 4px rgba(56,189,248,.12)}
+#xaChatPanel .xaChatFoot button{width:40px;height:40px;min-width:40px;min-height:40px;
+  border-radius:50%;border:0;background:transparent;color:var(--xa-muted);font-size:16px}
+#xaChatPanel .xaChatFoot button:hover{background:transparent;color:var(--xa-text)}
+#xaChatPanel #xaChatSend{background:var(--xac-grad,linear-gradient(135deg,#2dd4f0,#6d8dff));
+  color:#06121c;box-shadow:0 8px 20px -8px rgba(45,212,240,.6)}
+#xaChatPanel #xaChatSend:hover{filter:brightness(1.1)}
+#xaChatPanel #xaChatSend:disabled{opacity:.45;box-shadow:none}
+/* 7 -- sidebar */
+#xaChatPanel #xaSide{padding:16px 12px}
+#xaChatPanel .xaSess{position:relative;margin:0 0 2px;padding:12px 12px 12px 16px;
+  border-radius:var(--r-btn);transition:background .15s ease,color .15s ease}
+#xaChatPanel .xaSess.on{background:rgba(45,212,240,.10);color:var(--xa-text)}
+#xaChatPanel .xaSess.on::before{content:"";position:absolute;left:0;top:8px;bottom:8px;width:3px;
+  border-radius:2px;background:var(--xac-grad,linear-gradient(180deg,#2dd4f0,#6d8dff))}
+#xaChatPanel #xaSideSearch{border-radius:var(--r-pill)}
+/* 9 -- 8px grid */
+#xaChatPanel.xaPageMode #xaChatMsgs{padding:24px}
+#xaChatPanel.xaPageMode .xaPersonaRow{padding:12px 24px 0}
+#pg-chat.xaOpen{padding:16px 24px}
+/* phone */
+@media (max-width:640px){
+  #xaChatPanel:not(.xaPageMode){left:0;right:0;bottom:0;width:100vw;
+    border-radius:var(--r-panel) var(--r-panel) 0 0;border-left:0;border-right:0;border-bottom:0}
+  #xaChatPanel .xaStarterGrid{grid-template-columns:1fr}
+  #xaChatPanel .xaStarter{min-height:60px;padding:14px}
+  #xaChatPanel .xaEmpty{padding:24px 16px}
+  #xaChatPanel .xaChatFoot{padding:10px 12px 14px;gap:6px}
+  #xaChatPanel #xaChatInput{min-height:52px;padding:12px 16px;font-size:15px}
+  #xaChatPanel .xaChatFoot button{width:44px;height:44px;min-width:44px;min-height:44px}
+  #xaChatPanel .xaPersonaSeg button{padding:0 12px}
+}
 </style>
 <div id="xaChatRoot" style="display:none">
   <!-- v34.1.12: the 🤺 trigger lives in the top bar now; this root hosts the
@@ -33311,13 +33467,16 @@ function renderChips(){
   else if(XAC.lastEnt && XAC.lastEnt.k === 'agency'){ chips.push({label:'\u{1F3E6} Agency '+XAC.lastEnt.id+' summary', fill:'Summarize what you know about agency '+XAC.lastEnt.id}); }
   chips.push({label:'\u{1F4DD} Draft reply in \u0627\u0644\u0639\u0631\u0628\u064A\u0629', fill:'Draft a polite reply in Arabic for this case: '});
   chips.push({label:'\u{1F4D6} Explain a rule', fill:'Explain the rule about '});
-  row.innerHTML = '';
-  chips.slice(0,3).forEach(function(c){
+  var mk = function(c){
     var b = document.createElement('button');
     b.type = 'button'; b.className = 'xaChip'; b.textContent = c.label;
     b.onclick = function(){ inputEl.value = c.fill; inputEl.dir = dirFor(inputEl.value); autoGrow(); inputEl.focus(); };
-    row.appendChild(b);
-  });
+    return b;
+  };
+  row.innerHTML = '';
+  chips.slice(0,3).forEach(function(c){ row.appendChild(mk(c)); });
+  var ec = document.getElementById('xaEmptyChips');   /* v34.12.1: same pills under the start-screen cards */
+  if(ec){ ec.innerHTML = ''; chips.slice(0,3).forEach(function(c){ ec.appendChild(mk(c)); }); }
   if(typeof xaCtxUpdate === 'function'){ xaCtxUpdate(); }
 }
 function xaFreshness(){
@@ -33523,6 +33682,8 @@ function xaKbReset(btn, buildBtn){
   });
 }
 function addMsg(text, who, isErr, via){
+  var _em = msgsEl.querySelector ? msgsEl.querySelector('.xaEmpty') : null;
+  if(_em){ _em.remove(); }   /* v34.12.1: start screen leaves once a message exists */
   var d = document.createElement('div');
   d.className = 'xaMsg ' + (who==='user' ? 'user' : 'bot') + (isErr ? ' err' : '');
   d.dir = dirFor(text);
@@ -34001,8 +34162,10 @@ function xaEmptyState(){
       '<button class="xaStarter" data-fill="Show my open tickets"><span class="xaStarterIco">\u{1F4CB}</span>My queue</button>' +
       '<button class="xaStarter" data-fill="Why are tickets rejected this month?"><span class="xaStarterIco">\u26A0\uFE0F</span>Top reject reasons</button>' +
     '</div>' +
+    '<div class="xaEmptyChips" id="xaEmptyChips"></div>' +
     '<div class="xaAskMe">Type <b>/</b> for commands \u00b7 <button type="button" id="xaAskMeBtn">What can I ask?</button></div>';
   msgsEl.appendChild(e);
+  if(typeof renderChips === 'function'){ renderChips(); }   /* v34.12.1: chips land under the cards */
   e.querySelectorAll('.xaStarter').forEach(function(b){
     b.onclick = function(){ inputEl.value = b.getAttribute('data-fill'); autoGrow(); inputEl.dir = dirFor(inputEl.value); inputEl.focus(); };
   });
