@@ -30928,7 +30928,7 @@ document.addEventListener('keydown', function(e){
     if(drawer&&drawer.classList.contains('open')) drawer.classList.remove('open');
 });
 
-window.SAM19_BUILD='v34.12.1 ai-level-ui+chat-redesign 2026-12-14';
+window.SAM19_BUILD='v34.12.3 chat-fashion-aurora-silk 2026-12-15';
 (function(){
 if(window.__sam19)return;window.__sam19=true;
 
@@ -33271,6 +33271,262 @@ h3.xaH{font-size:17px}h4.xaH{font-size:15.5px}h5.xaH,h6.xaH{font-size:14px;color
   #xaChatPanel .xaChatFoot button{width:44px;height:44px;min-width:44px;min-height:44px}
   #xaChatPanel .xaPersonaSeg button{padding:0 12px}
 }
+
+/* ===== v34.12.2 (Ahmed: "Chat redesign applied per your spec still not
+   satisfied") — header de-crowd + persona track in the drawer. The header
+   persona <select> collided with the title on narrow widths AND duplicated
+   the segmented track; the rounded track now shows in the drawer too (it
+   was page-mode only, so the v34.12.1 persona styling was invisible to
+   most users) and the select leaves the header (still in the DOM -- the
+   module reads personaSel.value). Evidence toggle leaves the drawer header
+   (the evidence panel renders in page mode only); the width toggle leaves
+   phones (meaningless at 100vw). Title gets min-width:0 so it ellipsizes
+   instead of colliding. */
+#xaChatPanel .xaHeadL{min-width:0}
+#xaChatPanel .xaChatTitle{min-width:0}
+#xaChatPanel #xaChatPersona{display:none}
+#xaChatPanel .xaPersonaRow{display:block;background:transparent;border-top:0;
+  padding:10px 14px 2px}
+#xaChatPanel.xaPageMode .xaPersonaRow{padding:12px 24px 0}
+#xaChatPanel:not(.xaPageMode) #xaEvBtn,
+#xaChatPanel:not(.xaPageMode) #xaChatHist,
+#xaChatPanel:not(.xaPageMode) #xaChatWide{display:none}
+#xaChatPanel #xaChatLang{max-width:96px}
+/* clip the title so a squeezed header ellipsizes instead of the name text
+   overflowing under the language select (measured: .xaHeadL got 37px while
+   the name painted 85px past it) */
+#xaChatPanel .xaChatTitle{min-width:0;overflow:hidden}
+#xaChatPanel .xaChatTitle > span{display:block;overflow:hidden;
+  text-overflow:ellipsis;white-space:nowrap}
+#xaChatPanel:not(.xaPageMode) .xaChatSub{display:none}
+@media (max-width:640px){
+  #xaChatPanel .xaChatHead{gap:6px;padding:0 10px}
+  #xaChatPanel .xaChatSub{display:none}
+  #xaChatPanel .xaPersonaRow{padding:8px 10px 2px}
+}
+
+/* ===== v34.12.3 (Ahmed, interaction 7719248894118333392: "A when the
+   website is dark, B when the website theme is light") — the chat now
+   wears TWO fashion looks driven by the portal theme: AURORA (dark
+   jewel: glass bubbles, aurora panel glow, cyan/indigo/magenta
+   gradients, conic-ring avatar) is the default; SILK (pearl white,
+   ink bubbles, pastel icon tiles, minimal) takes over under
+   [data-theme="light"]. Pure CSS, no markup/JS changes; all v34.12.2
+   header fixes kept. ===== */
+/* ===== FASHION VARIANT A -- "AURORA" (injected last on purpose) ===== */
+#xaChatPanel,#xaChatPanel.xaPageMode{
+  --xa-bg:#0a0f1e; --xa-bg2:#121a33; --xa-ink:#0d1530;
+  --xa-text:#e9eefc; --xa-muted:#8f9ac0; --xa-border:rgba(140,160,255,.16);
+  --xa-head:rgba(255,255,255,.03);
+  --xa-ac:#5ee7ff; --xa-acink:#06121c;
+  --xline:rgba(140,160,255,.14);
+  --xac-grad:linear-gradient(135deg,#22d3ee,#818cf8 55%,#e879f9);
+  border:1px solid rgba(140,160,255,.18);
+  background:
+    radial-gradient(65% 42% at 88% -6%, rgba(34,211,238,.22), transparent 62%),
+    radial-gradient(58% 40% at -8% 100%, rgba(129,140,248,.20), transparent 62%),
+    radial-gradient(46% 34% at 104% 96%, rgba(232,121,249,.14), transparent 60%),
+    linear-gradient(180deg,#0c1226,#090e1d);
+  box-shadow:0 30px 80px -16px rgba(2,6,23,.85),0 0 0 1px rgba(94,231,255,.05),
+    0 0 60px -20px rgba(94,231,255,.25);
+}
+#xaChatPanel .xaChatHead,#xaChatPanel.xaPageMode .xaChatHead{
+  background:rgba(255,255,255,.03);backdrop-filter:blur(14px);-webkit-backdrop-filter:blur(14px);
+  border-bottom:1px solid rgba(140,160,255,.12)}
+#xaChatPanel #xaChatName{
+  background:linear-gradient(90deg,#5ee7ff,#a5b4fc 55%,#f0abfc);
+  -webkit-background-clip:text;background-clip:text;color:transparent;font-weight:800}
+#xaChatPanel .xaAv{
+  background:conic-gradient(from 210deg,#22d3ee,#818cf8,#e879f9,#22d3ee);
+  box-shadow:0 0 0 2px rgba(94,231,255,.35),0 0 18px rgba(94,231,255,.45);color:#06121c}
+#xaChatPanel .xaChatHead select{background:rgba(255,255,255,.05);border:1px solid rgba(140,160,255,.16);color:#c7d0ec}
+#xaChatPanel .xaChatHead button{color:#8f9ac0}
+#xaChatPanel .xaChatHead button:hover{background:rgba(255,255,255,.06);color:#e9eefc}
+#xaChatPanel .xaSyncPill{background:rgba(52,211,153,.10);border:1px solid rgba(52,211,153,.25);color:#7ee8c0}
+#xaChatPanel .xaPersonaSeg,#xaChatPanel.xaPageMode .xaPersonaSeg{background:rgba(255,255,255,.04);border:1px solid rgba(140,160,255,.14)}
+#xaChatPanel .xaPersonaSeg button,#xaChatPanel.xaPageMode .xaPersonaSeg button{color:#8f9ac0}
+#xaChatPanel .xaPersonaSeg button.on,#xaChatPanel.xaPageMode .xaPersonaSeg button.on,
+#xaChatPanel.xaPageMode .xaPersonaSeg button[aria-pressed="true"]{
+  background:var(--xac-grad);color:#081018;
+  box-shadow:0 6px 20px -6px rgba(94,231,255,.6)}
+#xaChatPanel #xaChatMsgs,#xaChatPanel.xaPageMode #xaChatMsgs{background:transparent}
+#xaChatPanel .xaMsg.bot,#xaChatPanel.xaPageMode .xaMsg.bot{
+  background:rgba(255,255,255,.05);border:1px solid rgba(140,160,255,.14);
+  backdrop-filter:blur(8px);-webkit-backdrop-filter:blur(8px);color:#e9eefc;border-radius:16px}
+#xaChatPanel .xaMsg.user,#xaChatPanel.xaPageMode .xaMsg.user{
+  background:linear-gradient(135deg,#0ea5e9,#6366f1 60%,#a855f7);color:#fff;
+  border-radius:16px;box-shadow:0 8px 24px -10px rgba(99,102,241,.55)}
+#xaChatPanel .xaEmptyH{
+  font-size:23px;font-weight:800;letter-spacing:-.01em;
+  background:linear-gradient(90deg,#5ee7ff,#a5b4fc 60%,#f0abfc);
+  -webkit-background-clip:text;background-clip:text;color:transparent}
+#xaChatPanel .xaEmptySub{color:#8f9ac0}
+#xaChatPanel .xaStarter{
+  background:rgba(255,255,255,.045);border:1px solid rgba(140,160,255,.14);
+  border-radius:16px;color:#dbe3f8;backdrop-filter:blur(6px);-webkit-backdrop-filter:blur(6px)}
+#xaChatPanel .xaStarter:hover{border-color:rgba(94,231,255,.45);
+  box-shadow:0 12px 30px -12px rgba(34,211,238,.35);transform:translateY(-2px)}
+#xaChatPanel .xaStarter .xaStarterIco{background:linear-gradient(135deg,rgba(34,211,238,.25),rgba(129,140,248,.25));color:#7ee7ff}
+#xaChatPanel .xaStarter:nth-of-type(2) .xaStarterIco{background:linear-gradient(135deg,rgba(167,139,250,.28),rgba(232,121,249,.22));color:#c4b5fd}
+#xaChatPanel .xaStarter:nth-of-type(3) .xaStarterIco{background:linear-gradient(135deg,rgba(52,211,153,.25),rgba(34,211,238,.20));color:#6ee7b7}
+#xaChatPanel .xaStarter:nth-of-type(4) .xaStarterIco{background:linear-gradient(135deg,rgba(245,158,11,.28),rgba(232,121,249,.18));color:#fbbf24}
+#xaChatPanel .xaChip{background:rgba(255,255,255,.04);border:1px solid rgba(140,160,255,.16);color:#c7d0ec}
+#xaChatPanel .xaChip:hover{border-color:rgba(94,231,255,.5);color:#5ee7ff}
+#xaChatPanel #xaChatInput{
+  background:rgba(255,255,255,.05);border:1px solid rgba(140,160,255,.16);color:#e9eefc}
+#xaChatPanel #xaChatInput::placeholder{color:#6b7699}
+#xaChatPanel #xaChatInput:focus{border-color:rgba(94,231,255,.55);
+  box-shadow:0 0 0 4px rgba(94,231,255,.14),0 0 28px rgba(94,231,255,.12)}
+#xaChatPanel #xaChatSend{
+  background:var(--xac-grad);color:#081018;
+  box-shadow:0 10px 26px -8px rgba(94,231,255,.65)}
+#xaChatPanel .xaChatFoot button{color:#8f9ac0}
+#xaChatPanel .xaChatFoot button:hover{background:rgba(255,255,255,.06);color:#e9eefc}
+#xaChatPanel .xaChatHint{color:#6b7699}
+#xaChatPanel .xaKbBtn{border-color:rgba(167,139,250,.5);background:rgba(129,140,248,.15);color:#c4b5fd}
+#xaChatPanel .xaAskMe{color:#6b7699}
+#xaChatPanel .xaAskMe button{color:#5ee7ff}
+
+
+/* ===== FASHION VARIANT B -- "SILK" (injected last on purpose) ===== */
+[data-theme="light"] #xaChatPanel,
+[data-theme="light"] #xaChatPanel.xaPageMode
+{
+  --xa-bg:#fcfdff; --xa-bg2:#f3f5fa; --xa-ink:#ffffff;
+  --xa-text:#17203a; --xa-muted:#6b7590; --xa-border:rgba(23,32,58,.10);
+  --xa-head:#ffffff;
+  --xa-ac:#4f6df5; --xa-acink:#ffffff;
+  --xline:rgba(23,32,58,.08);
+  --xac-grad:linear-gradient(135deg,#4f6df5,#7c5cf0);
+  border:1px solid rgba(23,32,58,.07);
+  background:linear-gradient(180deg,#ffffff,#f8f9fd);
+  box-shadow:0 32px 80px -20px rgba(23,32,58,.25),0 4px 16px -6px rgba(23,32,58,.08);
+}
+[data-theme="light"] #xaChatPanel .xaChatHead,
+[data-theme="light"] #xaChatPanel.xaPageMode .xaChatHead
+{
+  background:#ffffff;border-bottom:1px solid rgba(23,32,58,.07)}
+[data-theme="light"] #xaChatPanel #xaChatName
+{color:#17203a;font-weight:800;letter-spacing:-.01em;
+  background:none;-webkit-background-clip:initial;background-clip:initial}
+[data-theme="light"] #xaChatPanel .xaChatSub
+{color:#98a1ba}
+[data-theme="light"] #xaChatPanel .xaAv
+{
+  background:linear-gradient(135deg,#4f6df5,#7c5cf0);color:#fff;font-weight:800;
+  box-shadow:0 6px 16px -6px rgba(79,109,245,.5)}
+[data-theme="light"] #xaChatPanel .xaChatHead select
+{background:#f3f5fa;border:1px solid rgba(23,32,58,.08);color:#3c4763;border-radius:10px}
+[data-theme="light"] #xaChatPanel .xaChatHead button
+{color:#8a93ad}
+[data-theme="light"] #xaChatPanel .xaChatHead button:hover
+{background:#f3f5fa;color:#17203a}
+[data-theme="light"] #xaChatPanel .xaSyncPill
+{background:rgba(22,163,74,.08);border:1px solid rgba(22,163,74,.20);color:#15803d}
+[data-theme="light"] #xaChatPanel .xaSyncDot
+{background:#22c55e}
+[data-theme="light"] #xaChatPanel .xaPersonaSeg,
+[data-theme="light"] #xaChatPanel.xaPageMode .xaPersonaSeg
+{background:#f3f5fa;border:1px solid rgba(23,32,58,.07)}
+[data-theme="light"] #xaChatPanel .xaPersonaSeg button,
+[data-theme="light"] #xaChatPanel.xaPageMode .xaPersonaSeg button
+{color:#6b7590}
+[data-theme="light"] #xaChatPanel .xaPersonaSeg button.on,
+[data-theme="light"] #xaChatPanel.xaPageMode .xaPersonaSeg button.on,
+[data-theme="light"] #xaChatPanel.xaPageMode .xaPersonaSeg button[aria-pressed="true"]
+{
+  background:#17203a;color:#fff;box-shadow:0 6px 16px -6px rgba(23,32,58,.4)}
+[data-theme="light"] #xaChatPanel #xaChatMsgs,
+[data-theme="light"] #xaChatPanel.xaPageMode #xaChatMsgs
+{background:transparent}
+[data-theme="light"] #xaChatPanel .xaMsg.bot,
+[data-theme="light"] #xaChatPanel.xaPageMode .xaMsg.bot
+{
+  background:#f3f5fa;border:0;color:#17203a;border-radius:18px}
+[data-theme="light"] #xaChatPanel .xaMsg.user,
+[data-theme="light"] #xaChatPanel.xaPageMode .xaMsg.user
+{
+  background:#17203a;color:#fff;border-radius:18px;
+  box-shadow:0 10px 24px -12px rgba(23,32,58,.45)}
+[data-theme="light"] #xaChatPanel .xaEmptyH
+{font-size:24px;font-weight:800;letter-spacing:-.02em;color:#17203a;
+  background:none;-webkit-background-clip:initial;background-clip:initial}
+[data-theme="light"] #xaChatPanel .xaEmptySub
+{color:#6b7590}
+[data-theme="light"] #xaChatPanel .xaStarter
+{
+  background:#ffffff;border:1px solid rgba(23,32,58,.09);border-radius:16px;color:#17203a;
+  box-shadow:0 1px 2px rgba(23,32,58,.04)}
+[data-theme="light"] #xaChatPanel .xaStarter:hover
+{border-color:rgba(79,109,245,.4);
+  box-shadow:0 14px 30px -14px rgba(23,32,58,.18);transform:translateY(-2px)}
+[data-theme="light"] #xaChatPanel .xaStarter .xaStarterIco
+{background:rgba(79,109,245,.10);color:#4f6df5}
+[data-theme="light"] #xaChatPanel .xaStarter:nth-of-type(2) .xaStarterIco
+{background:rgba(124,92,240,.10);color:#7c5cf0}
+[data-theme="light"] #xaChatPanel .xaStarter:nth-of-type(3) .xaStarterIco
+{background:rgba(22,163,74,.10);color:#16a34a}
+[data-theme="light"] #xaChatPanel .xaStarter:nth-of-type(4) .xaStarterIco
+{background:rgba(217,119,6,.12);color:#d97706}
+[data-theme="light"] #xaChatPanel .xaChip
+{background:#ffffff;border:1px solid rgba(23,32,58,.10);color:#3c4763}
+[data-theme="light"] #xaChatPanel .xaChip:hover
+{border-color:rgba(79,109,245,.5);color:#4f6df5}
+[data-theme="light"] #xaChatPanel #xaChatInput
+{
+  background:#ffffff;border:1px solid rgba(23,32,58,.10);color:#17203a;
+  box-shadow:0 1px 2px rgba(23,32,58,.04)}
+[data-theme="light"] #xaChatPanel #xaChatInput::placeholder
+{color:#9aa3bc}
+[data-theme="light"] #xaChatPanel #xaChatInput:focus
+{border-color:rgba(79,109,245,.55);
+  box-shadow:0 0 0 4px rgba(79,109,245,.12)}
+[data-theme="light"] #xaChatPanel #xaChatSend
+{background:#17203a;color:#fff;box-shadow:0 10px 22px -10px rgba(23,32,58,.5)}
+[data-theme="light"] #xaChatPanel #xaChatSend:hover
+{background:#2a3757;filter:none}
+[data-theme="light"] #xaChatPanel .xaChatFoot button
+{color:#8a93ad}
+[data-theme="light"] #xaChatPanel .xaChatFoot button:hover
+{background:#f3f5fa;color:#17203a}
+[data-theme="light"] #xaChatPanel .xaChatHint
+{color:#9aa3bc}
+[data-theme="light"] #xaChatPanel .xaKbBtn
+{border-color:rgba(124,92,240,.4);background:rgba(124,92,240,.08);color:#7c5cf0}
+[data-theme="light"] #xaChatPanel .xaAskMe
+{color:#9aa3bc}
+[data-theme="light"] #xaChatPanel .xaAskMe button
+{color:#4f6df5}
+/* pagemode: the v34.9.0 premium layer runs on --xac-* tokens + two hardcoded
+   dark strips (head/foot) -- flip the tokens to pearl and lighten the strips */
+[data-theme="light"] #xaChatPanel.xaPageMode
+{
+  --xac-bg:#f8f9fd; --xac-bg2:#eef1f8; --xac-panel:#ffffff;
+  --xac-line:rgba(23,32,58,.09); --xac-line2:rgba(23,32,58,.16);
+  --xac-text:#17203a; --xac-dim:#6b7590; --xac-acc:#4f6df5;
+}
+[data-theme="light"] #xaChatPanel.xaPageMode .xaChatHead
+{
+  background:#ffffff;border-bottom:1px solid rgba(23,32,58,.07)}
+[data-theme="light"] #xaChatPanel.xaPageMode .xaChatFoot
+{
+  background:#ffffff;border-top:1px solid rgba(23,32,58,.07)}
+[data-theme="light"] #xaChatPanel.xaPageMode #xaChatSend
+{
+  background:#17203a;color:#fff;box-shadow:0 10px 22px -10px rgba(23,32,58,.5)}
+[data-theme="light"] #xaChatPanel.xaPageMode .xaSideNew
+{
+  background:#17203a;color:#fff;box-shadow:0 8px 20px -8px rgba(23,32,58,.35)}
+[data-theme="light"] #xaChatPanel.xaPageMode .xaSideNew:hover
+{box-shadow:0 12px 26px -8px rgba(23,32,58,.45)}
+[data-theme="light"] #xaChatPanel.xaPageMode #xaSide
+{border-right:1px solid rgba(23,32,58,.07)}
+[data-theme="light"] #xaChatPanel.xaPageMode #xaMeterFill
+{background:linear-gradient(135deg,#4f6df5,#7c5cf0)}
+[data-theme="light"] #xaChatPanel .xaSess.on
+{background:rgba(79,109,245,.10)}
+[data-theme="light"] #xaChatPanel .xaSess.on::before
+{background:linear-gradient(180deg,#4f6df5,#7c5cf0)}
 </style>
 <div id="xaChatRoot" style="display:none">
   <!-- v34.1.12: the 🤺 trigger lives in the top bar now; this root hosts the
