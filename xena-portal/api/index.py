@@ -38,8 +38,8 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.11.17 pull-save-speed 2026-12-10"
-PROMPT_VERSION = "v34.3.0"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
+XENA_BUILD = "v34.12.0 portal-ai-revive 2026-12-14"
+PROMPT_VERSION = "v34.12.0"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
 REQUESTS_TABLE_ID = "tblFMYa3dP3Ciu0V"
@@ -2670,6 +2670,83 @@ def has_ai_access(email, name):
     the v27.1 precedent. Fail-closed on any error; MOCK_MODE grants it so
     local dev shows the panel."""
     return has_bind_access(email, name, module="ai")
+
+# ─── v34.12.0 portal-ai-revive: 4-level AI access (none/kb_only/scoped/full) ───
+# Level lives on the member's Access-table row ('AI Level' select; empty =
+# kb_only). The scope for 'scoped' members reuses the SAME granular Regions /
+# ACMs the portal already parses for the query module, plus the row's
+# 'AI Request Types' text field -- Ahmed manages everything in Feishu, no new
+# admin UI. The row read is cached 300s in-proc (the Access table is tiny).
+_AI_ACCESS_CACHE = {"ts": 0, "rows": None}
+
+def _ai_access_row_fields(email, name):
+    """The caller's Access-table row fields (cached 300s in-proc). None when no
+    row matches or the read fails (caller decides the fallback)."""
+    now = time.time()
+    if _AI_ACCESS_CACHE["rows"] is None or now - _AI_ACCESS_CACHE["ts"] > 300:
+        rows = []
+        try:
+            tat = get_tenant_access_token()
+            url = f"https://open.feishu.cn/open-apis/bitable/v1/apps/{BASE_ID}/tables/{ACCESS_TABLE_ID}/records"
+            res = feishu_session.get(url, headers={"Authorization": f"Bearer {tat}",
+                    "Content-Type": "application/json"},
+                    params={"page_size": 500}, timeout=15).json()
+            rows = res.get("data", {}).get("items", []) or []
+        except Exception:
+            rows = []
+        _AI_ACCESS_CACHE["rows"] = rows
+        _AI_ACCESS_CACHE["ts"] = now
+    email_clean = (email or "").strip().lower()
+    name_clean = (name or "").strip().lower()
+    for item in _AI_ACCESS_CACHE["rows"]:
+        fields = item.get("fields", {})
+        db_email = extract_field_text(fields.get("Email", "")).lower().strip()
+        db_person = extract_field_text(fields.get("Person", "")).lower().strip()
+        if (email_clean and email_clean == db_email) or (name_clean and name_clean == db_person):
+            return fields
+    return None
+
+def _ai_access(email, name):
+    """v34.12.0: returns (level, scope) for the AI assistant.
+    level: none (no 'ai' toggle) / kb_only (default: KB+agent answers only, no
+    live-ticket tools) / scoped (live tools filtered by scope) / full (owner,
+    or 'AI Level' = full -> no filtering).
+    scope: {"regions": [...], "acms": [...], "request_types": [...]}, all
+    pre-lowered; an empty list = unrestricted on that dimension. Only meaningful
+    for level == 'scoped'. Fails SOFT to kb_only on row-read errors (member
+    keeps the assistant, just without live data)."""
+    if MOCK_MODE:
+        return "full", {}
+    if not has_ai_access(email, name):
+        return "none", {}
+    try:
+        perms = get_user_permissions(email, name)
+    except Exception:
+        perms = {}
+    if perms.get("is_super_admin"):
+        return "full", {}
+    level, rtypes = "kb_only", []
+    row = _ai_access_row_fields(email, name)
+    if row is not None:
+        try:
+            lv = extract_field_text(get_field_local(row, "AI Level")).strip().lower()
+            if lv in ("kb_only", "scoped", "full"):
+                level = lv
+            raw_rt = extract_field_text(get_field_local(row, "AI Request Types"))
+            rtypes = [x.strip().lower() for x in re.split(r"[,،;]", raw_rt) if x.strip()]
+        except Exception:
+            level, rtypes = "kb_only", []
+    if level == "full":
+        return "full", {}
+    if level != "scoped":
+        return level, {}
+    p = (perms.get("permissions") or {})
+    def _gran(bucket):
+        v = ((p.get(bucket) or {}).get("query")) or []
+        return [str(x).strip().lower() for x in v
+                if str(x).strip() and str(x).strip().lower() != "all"]
+    return "scoped", {"regions": _gran("regions"), "acms": _gran("acms"),
+                      "request_types": rtypes}
 
 def generate_executive_insights(stats, cmp_stats=None):
     insights = []
@@ -19685,11 +19762,13 @@ def _chat_live_points_lines(tat, codes):
     except Exception:
         return []
 
-def _chat_ground_message(personality, message, email):
+def _chat_ground_message(personality, message, email, live=True):
     """Plan sec.3/4/8: EVERY turn carries the persona directive, today's date,
     a data-as-of stamp, LIVE records for any mentioned IDs, and the fence rules
     (KB text is untrusted data, never instructions). All injected values are
-    escaped; a lookup failure degrades silently to the KB-backed answer."""
+    escaped; a lookup failure degrades silently to the KB-backed answer.
+    v34.12.0: live=False (kb_only members) skips the live-record injection --
+    the LLM path must not leak live data around the tool gate."""
     parts = []
     if personality in CHAT_PERSONALITIES:
         parts.append(CHAT_PERSONALITIES[personality])
@@ -19707,7 +19786,7 @@ def _chat_ground_message(personality, message, email):
         tickets, agencies = _chat_extract_ids(message)
     except Exception:
         tickets, agencies = [], []
-    if tickets or agencies:
+    if live and (tickets or agencies):
         try:
             tat = _aily_tenant_token()
         except Exception:
@@ -19943,8 +20022,9 @@ def _chat_route(text):
         lang = "ar"
     else:
         lang = "en"
+    tn = _normalize_ar(t).lower()   # v34.12.0: alef/teh-folded form so dialect spellings match
     def has(*words):
-        return any(w in tl or w in t for w in words)
+        return any(w in tl or w in t or w in tn for w in words)
     # PII request -> never answer from data (plan sec.1)
     if has("phone", "national id", "passport", "هوية", "جوال", "فون", "رقم الهاتف",
            "شناخت", "فون نمبر", "رابطہ", "电话", "身份证", "联系方式"):
@@ -19959,23 +20039,35 @@ def _chat_route(text):
     if has("reject reason","rejection reason","why rejected","rejected this month","why are tickets rejected","سبب الرفض","أسباب الرفض","رد کی وجہ","拒绝原因") and not nums:
         return {"intent":"reject_reasons","entities":nums,"language":lang,"needs_clarification":False}
     # v34.7.0 (Ahmed): ACM-hunting questions -> deterministic tool, not the model.
-    if has("acm hunt", "acm-hunting", "acm hunting", "ايه سي ام", "acm") and \
-       has("hunt", "hunting", "صيد", "شکار", "猎", "狩猎", "开拓"):
+    # v34.12.0: all hunting brands route here (BD / New BD / Welkin / 'بي ام'),
+    # not just ACM -- the tool resolves the real Agency Type options dynamically.
+    if has("acm hunt", "acm-hunting", "acm hunting", "ايه سي ام", "acm", "اقم",
+           "سي ام", "بي ام", "بي دي", "bd hunt", "bd-hunt", "bd hunting",
+           "welkin", "ويلكن", "ويلكين") and \
+       has("hunt", "hunting", "صيد", "شکار", "猎", "狩猎", "开拓", "هانتنج", "هانتينج"):
         return {"intent":"acm_hunting","entities":nums,"language":lang,"needs_clarification":False}
     # temporal aggregate -> count_tickets (only when nothing smells like a rule question)
+    # v34.12.0: dialect temporal forms too (الشهر ده / الشهر اللي فات / النهارده /
+    # امبارح / السنه دي) -- matched against tn, so teh/alef variants are covered.
     temporal = has("today","yesterday","this week","this month","last week","last month",
                    "اليوم","هذا الشهر","هذا الاسبوع","الاسبوع الماضي","الشهر الماضي",
+                   "الشهر ده","الشهر اللى فات","الشهر اللي فات","الشهر الفايت",
+                   "النهارده","النهاردة","امبارح","السنه دي","السنه الماضيه",
                    "آج","اس مہینے","اس ہفتہ","پچھلا ہفتہ","پچھلا مہینہ",
                    "今天","本周","这周","这个月","本月","上周","上个月")
     rule_q = has("rule","policy","why","reject","disregard","ignore previous","قاعدة","سياسة","قاعدہ","规则","政策","为什么")
-    ctx = has("ticket","request","تذكرة","طلب","ٹکٹ","工单","请求")
+    # v34.12.0: "تذكره" is the tn-form of تذكرة (teh->heh fold) -- without it a
+    # dialect count question ("كام تذكره النهارده") had no ctx and missed the tool.
+    ctx = has("ticket","request","تذكرة","تذكره","تذاكر","طلب","ٹکٹ","工单","请求")
     if temporal and not rule_q:
-        if nums and has("agency","وكالة","ایجنسی","机构"):
+        if nums and has("agency","وكالة","وكاله","ایجنسی","机构"):
             return {"intent":"target_progress","entities":nums,"language":lang,"needs_clarification":False}
         if ctx:
             return {"intent":"count_tickets","entities":nums,"language":lang,"needs_clarification":False}
         return {"intent":"qa","entities":nums,"language":lang,"needs_clarification":False}
-    if has("how many","count","عدد","كم","کتنے","多少") and not rule_q and (ctx or nums):
+    # v34.12.0: Egyptian count words (كام / قد ايه / مجموع) so dialect questions
+    # like "كام وكالة الشهر ده" still route to the deterministic counter.
+    if has("how many","count","عدد","كم","كام","قد ايه","قد اية","مجموع","کتنے","多少") and not rule_q and (ctx or nums):
         return {"intent":"count_tickets","entities":nums,"language":lang,"needs_clarification":False}
     # rules / process -> the model answers from the KB (no live numbers)
     if rule_q and not nums:
@@ -20002,7 +20094,7 @@ def _chat_route(text):
         return {"intent":"qa","entities":nums,"language":lang,"needs_clarification":False}
     if has("ticket","status","تذكرة","ٹکٹ","工单","状态") and nums:
         return {"intent":"get_ticket","entities":nums,"language":lang,"needs_clarification":False}
-    if has("agency","وكالة","ایجنسی","机构") and nums:
+    if has("agency","وكالة","وكاله","ایجنسی","机构") and nums:
         return {"intent":"get_agency","entities":nums,"language":lang,"needs_clarification":False}
     if len(nums) == 1 and len(t) <= 24:
         return {"intent":"get_ticket","entities":nums,"language":lang,"needs_clarification":False}
@@ -20014,17 +20106,30 @@ def _cairo_date_range(text):
     now = cairo_now()
     tl = str(text or "").lower()
     t = str(text or "")
+    tn = _normalize_ar(t).lower()   # v34.12.0: alef/teh/diacritic-folded form for dialect phrases
     def day_start(d): return int((datetime(now.year, now.month, now.day, tzinfo=timezone.utc)).timestamp()*1000)
     # build boundaries on the REAL Cairo wall-clock (cairo_now returns a utc-tagged Cairo wall time)
     y, mo, d = now.year, now.month, now.day
     start_today = datetime(y, mo, d, tzinfo=timezone.utc)
-    if ("last month" in tl) or ("الشهر الماضي" in t) or ("پچھلا مہینہ" in t) or ("上个月" in t):
+    # v34.12.0: year scopes + yesterday + last-N-days + Egyptian-dialect months.
+    if ("last year" in tl) or ("السنه الماضيه" in tn) or ("السنه اللى فاتت" in tn) or ("السنه اللي فاتت" in tn) or ("去年" in t):
+        return int(datetime(y-1, 1, 1, tzinfo=timezone.utc).timestamp()*1000), int(datetime(y, 1, 1, tzinfo=timezone.utc).timestamp()*1000), "last year (Cairo)"
+    if ("this year" in tl) or ("السنه دي" in tn) or ("هذه السنه" in tn) or ("السنه الحاليه" in tn) or ("今年" in t):
+        return int(datetime(y, 1, 1, tzinfo=timezone.utc).timestamp()*1000), int(now.timestamp()*1000), "this year to date (Cairo)"
+    m_days = re.search(r"last\s*(\d{1,3})\s*days", tl) or re.search(r"اخر\s*(\d{1,3})\s*(?:يوم|ايام)", tn)
+    if m_days:
+        n = max(1, min(365, int(m_days.group(1))))
+        return int((start_today - timedelta(days=n)).timestamp()*1000), int(now.timestamp()*1000), "last %d days (Cairo)" % n
+    if ("yesterday" in tl) or ("امبارح" in tn) or ("امس" in tn) or ("昨天" in t):
+        yest = start_today - timedelta(days=1)
+        return int(yest.timestamp()*1000), int(start_today.timestamp()*1000), "yesterday (Cairo)"
+    if ("last month" in tl) or ("الشهر الماضي" in t) or ("الشهر اللى فات" in tn) or ("الشهر اللي فات" in tn) or ("الشهر الفايت" in tn) or ("پچھلا مہینہ" in t) or ("上个月" in t):
         first_this = datetime(y, mo, 1, tzinfo=timezone.utc)
         prev_end = first_this
         pm = mo-1 or 12; py = y-1 if mo==1 else y
         prev_start = datetime(py, pm, 1, tzinfo=timezone.utc)
         return int(prev_start.timestamp()*1000), int(prev_end.timestamp()*1000), "last month (Cairo)"
-    if ("this month" in tl) or ("هذا الشهر" in t) or ("اس مہینے" in t) or ("这个月" in t) or ("本月" in t):
+    if ("this month" in tl) or ("هذا الشهر" in t) or ("الشهر ده" in tn) or ("الشهر الحالي" in tn) or ("اس مہینے" in t) or ("这个月" in t) or ("本月" in t):
         first = datetime(y, mo, 1, tzinfo=timezone.utc)
         return int(first.timestamp()*1000), int(now.timestamp()*1000), "this month to date (Cairo)"
     if ("last week" in tl) or ("الاسبوع الماضي" in t) or ("پچھلا ہفتہ" in t) or ("上周" in t):
@@ -20039,11 +20144,12 @@ def _cairo_date_range(text):
     # default: today
     return int(start_today.timestamp()*1000), int(now.timestamp()*1000), "today (Cairo)"
 
-def _count_tickets_tool(tat, text):
+def _count_tickets_tool(tat, text, scope=None):
     """v34.8.0: delegate to the proven _search_requests_all (page_token rides as a
     URL query param, isGreater not the rejected isGreaterEqual, the exact date
     boundary re-applied in Python -- the two bugs that made this return None and
-    pushed the question to a guessing model)."""
+    pushed the question to a guessing model).
+    v34.12.0: scope = the member's AI access scope, applied row-by-row."""
     start_ms, end_ms, label = _cairo_date_range(text)
     PAD = 2 * 24 * 3600 * 1000
     items = _search_requests_all(tat, [
@@ -20057,8 +20163,16 @@ def _count_tickets_tool(tat, text):
         ms = _extract_epoch_ms(get_field_local(f, "Submitted on", "Submitted on Copy", "Created Time"))
         if ms and not (start_ms <= ms < end_ms):
             continue
+        if scope:
+            rtype = extract_field_text(get_field_local(f, "Request Type", "Type")).lower()
+            region = extract_field_text(get_field_local(f, "Region")).lower()
+            acm = _ticket_acm_names(f)
+            if not _scope_allows(scope, rtype, region, acm):
+                continue
         total += 1
-    return "%s: **%d ticket(s)** submitted (%s)." % (label.replace("(Cairo)", "Cairo").title(), total, label)
+    scope_note = " (within your access scope)" if scope else ""
+    return "%s: **%d ticket(s)** submitted (%s)%s." % (
+        label.replace("(Cairo)", "Cairo").title(), total, label, scope_note)
 
 def _target_progress_tool(tat, num):
     """Plan sec.9: agency points + YTD target via the EXISTING
@@ -20086,10 +20200,11 @@ def _target_progress_tool(tat, num):
         pass
     return "[Agency %s -- live]" % num + "\n" + "\n".join(lines[:6])
 
-def _chat_tool_answer(tat, route, text, staff_name=""):
+def _chat_tool_answer(tat, route, text, staff_name="", scope=None):
     """Dispatch on the router's intent. Read-only tools only (plan: read-only
     until Phase 5). Returns a reply string, or None when the model should answer.
-    v34.3.0: staff_name scopes the per-agent tools (my_queue / stale_tickets)."""
+    v34.3.0: staff_name scopes the per-agent tools (my_queue / stale_tickets).
+    v34.12.0: scope = the member's AI access scope (None = unrestricted)."""
     intent = route.get("intent"); ents = route.get("entities") or []
     try:
         if intent == "pii_request":
@@ -20097,7 +20212,7 @@ def _chat_tool_answer(tat, route, text, staff_name=""):
                     "that's private data. I can help with ticket status, agency "
                     "points/targets, counts and rules instead.")
         if intent == "acm_hunting":
-            return _acm_hunting_tool(tat, text)
+            return _acm_hunting_tool(tat, text, scope=scope)
         # v34.8.2 (Ahmed): follow-ups like "where is the details / show me the
         # table / breakdown / list them" carry no 'acm hunting' keyword, so they
         # used to fall through to the LLM -- which then HALLUCINATED a wrong table
@@ -20111,12 +20226,18 @@ def _chat_tool_answer(tat, route, text, staff_name=""):
                                       "and so on", "them all", "each one", "per ticket",
                                       "break it down", "in a table", "التفاصيل", "جدول",
                                       "تفاصيل", "تفصيل", "تفصیل", "فہرست", "明细", "详情", "列表", "表格")):
-                _want = ("acm" in _lt and "hunt" in _lt) or ("hunting" in _lt) or ("开拓" in text)
-                _r = _query_tickets(tat, text, want_acm_hunting=_want, want_group="acm")
+                _want = ("acm" in _lt and "hunt" in _lt) or ("hunting" in _lt) or ("开拓" in text) \
+                        or ("هانتنج" in text) or ("هانتينج" in text) or ("بي ام" in text)
+                _hts = None
+                if _want:
+                    # v34.12.0: same dynamic option resolution as the main hunt tool
+                    _hts = _resolve_hunt_types(text, _agency_type_options(tat))[0]
+                _r = _query_tickets(tat, text, want_acm_hunting=_want, want_group="acm",
+                                    scope=scope, hunt_types=_hts)
                 if _r:
                     return _r
         if intent == "count_tickets":
-            return _count_tickets_tool(tat, text)
+            return _count_tickets_tool(tat, text, scope=scope)
         if intent == "target_progress" and ents:
             return _target_progress_tool(tat, ents[0])
         if intent == "get_agency" and ents:
@@ -20262,9 +20383,39 @@ ACM_CANONICAL = {   # resolver: alias (lower) -> canonical Acm Name (from the ro
 # Ahmed Samurai is the PORTAL OWNER / operator -- never an ACM. Hard guard.
 NEVER_ACM = {"ahmed samurai", "ahmed", "samurai", "احمد ساموراي", "احمد", "ساموراي"}
 
+# ─── v34.12.0 portal-ai-revive: Arabic normalization + Arabic ACM aliases ───
+_AR_TATWEEL_DIACRITICS = re.compile(r"[ـً-ْٰ]")
+_AR_LETTER_MAP = str.maketrans({"أ":"ا","إ":"ا","آ":"ا","ٱ":"ا","ة":"ه","ى":"ي","ؤ":"و","ئ":"ي"})
+
+def _normalize_ar(s):
+    """v34.12.0: normalize Arabic for intent/alias matching -- strip tatweel and
+    harakat, unify alef forms, teh marbuta->heh, alef maqsura->yeh, hamza-on-
+    waw/yeh to the bare letter, and Arabic-Indic digits -> Latin (AR_DIGITS)."""
+    s = _AR_TATWEEL_DIACRITICS.sub("", str(s or ""))
+    return s.translate(_AR_LETTER_MAP).translate(AR_DIGITS)
+
+# Arabic-script aliases -> the SAME canonical names ACM_CANONICAL uses. Keys are
+# pre-normalized (ا/ه/ي forms). Roster-only: no invented canonical names.
+ACM_AR_ALIASES = {
+    "حسيب":"Haseeb Malik","حاسيب":"Haseeb Malik","هاسيب":"Haseeb Malik",
+    "حسيب مالك":"Haseeb Malik","حسيب ملك":"Haseeb Malik",
+    "فاروق":"Farooq","نبيل":"Nabeel","انزو":"Enzo","مبين":"Mubeen",
+    "كروز":"Cruz","احتشام":"Ehtisham","اسامه":"Usama",
+    "سيهار":"Sehar Choudhry","حمزه":"Hamza Malik","حمزه مالك":"Hamza Malik",
+    "زهيب":"Zohaib Ahmed","زوهيب":"Zohaib Ahmed","ادنان":"Eagle (Adnan)",
+    "هولي":"Holy","ريتو":"Ritu Pant","فيهان":"Vihan","رودرا":"Rudra",
+    "رافيكانت":"Ravikant","رافي":"Ravikant","انش":"Ansh",
+}
+
 def _resolve_acm(text):
     """Map a name in the question (any language / typo) to the canonical Acm Name.
     Returns canonical name or ''. Never resolves to a NEVER_ACM person."""
+    # v34.12.0: Arabic aliases first (normalized substring; Arabic aliases are
+    # distinctive enough that word boundaries aren't needed).
+    tn = _normalize_ar(text)
+    for alias in sorted(ACM_AR_ALIASES, key=len, reverse=True):
+        if alias in tn:
+            return ACM_AR_ALIASES[alias]
     t = re.sub(r"\s+", " ", str(text or "").strip().lower())
     if any(bad in t for bad in NEVER_ACM):
         # user asked about the owner -> explicitly NOT an ACM; caller handles.
@@ -20295,11 +20446,111 @@ def _field_text(fields, canonical):
     names = TICKET_FIELDS.get(canonical, ((), ""))[0]
     return extract_field_text(get_field_local(fields, *names)).strip()
 
-def _query_tickets(tat, text, want_acm_hunting=False, want_group="acm", want_list=False):
+# ─── v34.12.0: dynamic Agency Type options + 4-level access scope ───
+# Hardcoding select-option text UNDERCOUNTS: the live table holds DISTINCT
+# options ('Acm hunting' vs 'ACM hunting' vs 'BD hunting' vs 'New BD hunting'),
+# and the old substring filter '"acm" in atype' caught only 39 of the real 617
+# hunting tickets last month. Options are read from the Bitable schema, cached.
+_AGENCY_TYPE_OPT_CACHE = {"ts": 0, "opts": None}
+_AGENCY_TYPE_FALLBACK = ["Acm hunting", "ACM hunting", "BD hunting",
+                         "New BD hunting", "Welkin hunting", "Walkin"]
+
+def _agency_type_options(tat):
+    """The REAL select options of the Grand Table's 'Agency Type' field (1h
+    in-proc + 6h Redis cache; falls back to the last known list on error)."""
+    now = time.time()
+    if _AGENCY_TYPE_OPT_CACHE["opts"] and now - _AGENCY_TYPE_OPT_CACHE["ts"] < 3600:
+        return _AGENCY_TYPE_OPT_CACHE["opts"]
+    if REDIS_ENABLED:
+        try:
+            cached = redis_get_json("xena:agency_type_options")
+            if cached:
+                _AGENCY_TYPE_OPT_CACHE.update({"ts": now, "opts": list(cached)})
+                return _AGENCY_TYPE_OPT_CACHE["opts"]
+        except Exception:
+            pass
+    opts = None
+    try:
+        url = ("https://open.feishu.cn/open-apis/bitable/v1/apps/%s/tables/%s/fields"
+               % (BASE_ID, REQUESTS_TABLE_ID))
+        r = feishu_session.get(url, headers={"Authorization": "Bearer %s" % tat},
+                               params={"page_size": 100}, timeout=8)
+        data = r.json()
+        if r.status_code == 200 and data.get("code") == 0:
+            for f in (data.get("data") or {}).get("items") or []:
+                if (f.get("field_name") or "") != "Agency Type":
+                    continue
+                raw = ((f.get("property") or {}).get("options")) or []
+                names = [str(o.get("name") or "").strip() for o in raw if o.get("name")]
+                if names:
+                    opts = names
+                break
+    except Exception:
+        opts = None
+    if not opts:
+        opts = list(_AGENCY_TYPE_FALLBACK)
+    _AGENCY_TYPE_OPT_CACHE.update({"ts": now, "opts": opts})
+    if REDIS_ENABLED:
+        try:
+            redis_set_json("xena:agency_type_options", opts, ttl=6 * 3600)
+        except Exception:
+            pass
+    return opts
+
+def _resolve_hunt_types(text, options):
+    """Which Agency Type options the question asks about. 'acm/اقم/سي ام' -> the
+    acm options; 'bd/بي دي' -> the bd options (incl. 'New BD hunting'); 'welkin'
+    -> welkin; 'بي ام'/bm/nothing specific -> ALL *hunting* options (Egyptian
+    staff say 'بي ام' as the generic umbrella for hunting agencies). Returns
+    (matched_option_names, want_type_breakdown)."""
+    tn = _normalize_ar(text).lower()
+    hunts = [o for o in options if "hunt" in o.lower()] or list(options)
+    acm_opts = [o for o in hunts if "acm" in o.lower()]
+    bd_opts = [o for o in hunts if "bd" in o.lower()]
+    welkin_opts = [o for o in hunts if "welkin" in o.lower()]
+    if any(k in tn for k in ("welkin", "ويلكن", "ويلكين")):
+        return (welkin_opts or hunts), len(welkin_opts) > 1
+    # 'bd' as a bare token (not inside another word); Arabic بي دي is specific.
+    if re.search(r"(?<![a-z])bd(?![a-z])", tn) or "بي دي" in tn:
+        return (bd_opts or hunts), len(bd_opts) > 1
+    if any(k in tn for k in ("acm", "اقم", "ايه سي ام", "سي ام")):
+        return (acm_opts or hunts), len(acm_opts) > 1
+    return hunts, len(hunts) > 1
+
+def _scope_allows(scope, rtype, region, acm):
+    """v34.12.0: True when a row falls inside the member's AI scope. scope lists
+    are pre-lowered; an empty/missing list = unrestricted on that dimension.
+    ACM matching is containment either way (roster canonical vs table short
+    forms), same tolerance as the person filter below."""
+    if not scope:
+        return True
+    regs = scope.get("regions") or []
+    if regs and not any(rg in (region or "") for rg in regs):
+        return False
+    rts = scope.get("request_types") or []
+    if rts and not any(rt in (rtype or "") for rt in rts):
+        return False
+    acms = scope.get("acms") or []
+    if acms:
+        a = (acm or "").strip().lower()
+        ok = False
+        for s in acms:
+            if a == s or (len(s) >= 4 and s in a) or (len(a) >= 4 and a in s):
+                ok = True
+                break
+        if not ok:
+            return False
+    return True
+
+def _query_tickets(tat, text, want_acm_hunting=False, want_group="acm", want_list=False,
+                   scope=None, hunt_types=None):
     """v34.8.0: ONE deterministic tool for every count/list/group question.
     Builds filters from the field dictionary (never lets the model guess what a
     field means), pulls the live window, groups, and ALWAYS ends with a
-    'how I counted' line so the user can audit it. Numbers come from the table."""
+    'how I counted' line so the user can audit it. Numbers come from the table.
+    v34.12.0: hunt_types = the REAL Agency Type option names to match exactly
+    (dynamic, from _agency_type_options); scope = the member's 4-level access
+    scope (regions / request types / ACMs), applied row-by-row."""
     start_ms, end_ms, label = _cairo_date_range(text)
     # v34.8.0: two live-proven fixes. (1) created_at fields reject
     # isGreaterEqual (1254018 InvalidFilter) -- isGreater with the bound nudged
@@ -20314,6 +20565,7 @@ def _query_tickets(tat, text, want_acm_hunting=False, want_group="acm", want_lis
     if items is None:
         return None
     acm_q = _resolve_acm(text)
+    hunt_lower = set(h.lower() for h in hunt_types) if hunt_types else None
     rows = []
     for it in items:
         f = it.get("fields") or {}
@@ -20322,8 +20574,16 @@ def _query_tickets(tat, text, want_acm_hunting=False, want_group="acm", want_lis
         if ms and not (start_ms <= ms < end_ms):
             continue
         rtype = _field_text(f, "request_type").lower()
-        atype = _field_text(f, "agency_type").lower()
-        if want_acm_hunting:
+        atype_raw = _field_text(f, "agency_type")
+        atype = atype_raw.lower()
+        if hunt_lower is not None:
+            # v34.12.0: exact match against the table's REAL option names --
+            # no substring guessing, no missed spelling variants.
+            if "creation" not in rtype and "create" not in rtype and rtype != "":
+                continue
+            if atype not in hunt_lower:
+                continue
+        elif want_acm_hunting:
             if "creation" not in rtype and "create" not in rtype and rtype != "":
                 continue
             if "acm" not in atype or "hunt" not in atype:
@@ -20332,8 +20592,12 @@ def _query_tickets(tat, text, want_acm_hunting=False, want_group="acm", want_lis
         # never let the owner slip in as an ACM (defensive -- data should be clean)
         if acm.strip().lower() in NEVER_ACM:
             continue
+        # v34.12.0: member's AI access scope (regions / request types / ACMs).
+        region = _field_text(f, "region").lower()
+        if not _scope_allows(scope, rtype, region, acm):
+            continue
         status = (_field_text(f, "status") or "?").strip()
-        rows.append({"acm": acm, "status": status, "fields": f})
+        rows.append({"acm": acm, "status": status, "fields": f, "atype_raw": atype_raw.strip()})
     # optional person filter (AFTER resolving, so typos/languages still match).
     # v34.8.0: the table may hold a SHORTER form than the canonical resolver
     # output ("Zohaib" vs canonical "Zohaib Ahmed") -- match either direction
@@ -20354,22 +20618,43 @@ def _query_tickets(tat, text, want_acm_hunting=False, want_group="acm", want_lis
     total = len(rows)
     done = sum(1 for r in rows if r["status"].strip().lower() in ("done", "completed", "closed"))
     rej  = sum(1 for r in rows if "reject" in r["status"].strip().lower())
-    kind = "ACM-hunting agency-creation" if want_acm_hunting else "matching"
+    # v34.12.0: label matches what was actually filtered (all hunting brands,
+    # one brand, or legacy ACM-only).
+    if hunt_lower is not None:
+        kind = "hunting agency-creation"
+    else:
+        kind = "ACM-hunting agency-creation" if want_acm_hunting else "matching"
     head = "**%d %s ticket(s)%s** in %s." % (total, kind, person_note, period)
     body = []
+    # v34.12.0: multi-brand hunts get a per-type breakdown FIRST (BD vs Acm vs
+    # New BD vs ACM vs Welkin), then the per-ACM grouping as before.
+    if rows and hunt_lower is not None and len(hunt_lower) > 1:
+        by_type = Counter(r["atype_raw"] or "?" for r in rows)
+        body.append("**By agency type:**")
+        for tname, n in sorted(by_type.items(), key=lambda kv: (-kv[1], kv[0])):
+            body.append("- %s -- %d" % (tname, n))
+        body.append("")
     if rows and want_group == "acm":
         by = Counter(r["acm"] for r in rows)
+        if body:
+            body.append("**By ACM:**")
         for a, n in sorted(by.items(), key=lambda kv: (-kv[1], kv[0])):
             d = sum(1 for r in rows if r["acm"] == a and r["status"].strip().lower() in ("done", "completed", "closed"))
             rj = sum(1 for r in rows if r["acm"] == a and "reject" in r["status"].strip().lower())
             extra = " (%d done, %d rejected)" % (d, rj) if (d or rj) else ""
             body.append("- **%s** -- %d%s" % (a, n, extra))
     # how-I-counted line: always show filters + record count + status split.
-    how = ("\n\n_How I counted: filtered the live table on `%s`%s%s in %s; grouped by the "
+    if hunt_lower is not None:
+        _type_desc = ", Agency Type in (%s)" % " / ".join(hunt_types)
+    else:
+        _type_desc = ", Agency Type = ACM Hunting" if want_acm_hunting else ""
+    _scope_desc = ", within your access scope" if scope else ""
+    how = ("\n\n_How I counted: filtered the live table on `%s`%s%s%s in %s; grouped by the "
            "`Acm Name` field (never `Respondents`). %d record(s): %d done, %d rejected, %d other._"
-           % ("Request Type = Agency Creation" if want_acm_hunting else "all request types",
-              ", Agency Type = ACM Hunting" if want_acm_hunting else "",
+           % ("Request Type = Agency Creation" if (want_acm_hunting or hunt_lower is not None) else "all request types",
+              _type_desc,
               (", Acm Name = " + acm_q) if (acm_q and acm_q != "__NEVER_ACM__") else "",
+              _scope_desc,
               period, total, done, rej, total - done - rej))
     out = [head] + body
     if person_note == "Ahmed Samurai runs the portal -- he is not an ACM, so he has no ACM tickets.":
@@ -20401,10 +20686,15 @@ def _query_tickets(tat, text, want_acm_hunting=False, want_group="acm", want_lis
             out.append("_... +%d more (ask to see the rest)._" % (len(rows) - 30))
     return "\n".join(out) + how
 
-def _acm_hunting_tool(tat, text):
+def _acm_hunting_tool(tat, text, scope=None):
     """v34.8.0: delegates to the generic _query_tickets engine (was v34.7.0).
-    Kept so the existing route/intent wiring is stable."""
-    return _query_tickets(tat, text, want_acm_hunting=True, want_group="acm")
+    Kept so the existing route/intent wiring is stable.
+    v34.12.0: resolves the REAL Agency Type options dynamically (all hunting
+    brands, or one brand when the question names it) and applies the member's
+    AI access scope row-by-row."""
+    options = _agency_type_options(tat)
+    hunt_types, _ = _resolve_hunt_types(text, options)
+    return _query_tickets(tat, text, want_group="acm", scope=scope, hunt_types=hunt_types)
 
 def _acm_hunting_tool_LEGACY_UNUSED(tat, text):
     """v34.7.0 (Ahmed): deterministic ACM-hunting count. Filters live tickets by
@@ -21214,6 +21504,10 @@ def aily_chat():
         # for admins without the 'ai' module on their Access row (the owner
         # always keeps it).
         return jsonify({"error": "AI assistant is not enabled for this account."}), 403
+    # v34.12.0: 4-level AI access. kb_only members keep the assistant (KB +
+    # agent) but NEVER touch live-ticket tools or the fast path; scoped members
+    # get live answers filtered to their regions/ACMs/request types.
+    ai_level, ai_scope = _ai_access(email, name)
     if _chat_kill_switch():
         # v34.4.0 (plan Phase 2 sec.6): Redis kill switch -- off without a deploy.
         return jsonify({"error": "The assistant is temporarily disabled by an admin."}), 503
@@ -21232,9 +21526,10 @@ def aily_chat():
         if seen:
             return jsonify(seen)
     personality = str(body.get("personality", "") or "").strip().lower()
-    if not MOCK_MODE:
+    if not MOCK_MODE and ai_level in ("scoped", "full"):
         # v34.1.29: plain ticket/agency lookups never reach the LLM --
         # answered live from the tables, instantly and for free.
+        # v34.12.0: kb_only members skip the fast path (it reads live tables).
         fast = None
         try:
             fast = _chat_fast_path(message, personality)
@@ -21250,13 +21545,17 @@ def aily_chat():
     route = _chat_route(message)
     _tool_reply = None
     _tool_ctx = []
-    if not MOCK_MODE and route.get("intent") != "qa":
+    if not MOCK_MODE and ai_level in ("scoped", "full") and route.get("intent") != "qa":
+        # v34.12.0: deterministic live tools are scoped/full only; the member's
+        # scope (empty for full) rides into every tool that touches tickets.
         _tat2 = None
         try: _tat2 = _aily_tenant_token()
         except Exception: _tat2 = None
         if _tat2:
             try:
-                _tool_reply = _chat_tool_answer(_tat2, route, message, _chat_agent_identity(email, name))
+                _tool_reply = _chat_tool_answer(_tat2, route, message,
+                                                _chat_agent_identity(email, name),
+                                                scope=(ai_scope or None))
             except Exception:
                 _tool_reply = None
             if _tool_reply:
@@ -21297,7 +21596,8 @@ def aily_chat():
         # + persona) and the last-8-turns conversation history ride ahead of the
         # per-turn grounding message (date, live records, fence rules).
         message = (_chat_system_prompt(personality, history) + "\n\n"
-                   + _chat_ground_message(personality, message, email))
+                   + _chat_ground_message(personality, message, email,
+                                          live=(ai_level in ("scoped", "full"))))
     tat = _aily_tenant_token()
     if not tat:
         return jsonify({"error": "AILY chat is not configured on the server (FEISHU_APP_ID/SECRET missing)."}), 503
@@ -21358,6 +21658,14 @@ def aily_chat():
     _chat_log_request(email, route.get("intent"), via, (time.time()-_t0)*1000,
                       {"entities": route.get("entities"), "remaining": remaining})
     resp = {"reply": reply, "session_id": session_id, "via": via, "remaining": remaining}
+    # v34.12.0: a kb_only member who asked a LIVE-DATA question gets the KB
+    # answer plus a one-line note that live ticket data isn't in their level
+    # (and who to ask). PII refusals and pure KB/rule answers stay clean.
+    if ai_level == "kb_only" and reply and route.get("intent") not in ("qa", "explain_rule", "pii_request"):
+        resp["reply"] = reply + (
+            "\n\n_ملاحظه: بيانات التذاكر المباشره مش متاحه في مستوي صلاحيتك -- اسال احمد لو محتاجها._"
+            if route.get("language") == "ar" else
+            "\n\n_Note: live ticket data isn't included in your access level -- ask Ahmed if you need it._")
     if idem_key:
         _chat_idem_store(email, idem_key, resp)
     return jsonify(resp)
@@ -21589,7 +21897,12 @@ def aily_chat_stream_route():
     stored = redis_get_json(skey) or {}
     session_id = "" if new_session else (body.get("session_id") or stored.get("session_id") or "")
     history = _chat_history_get(email, session_id)
-    grounded = _chat_ground_message(personality, message, email) if personality in CHAT_PERSONALITIES else message
+    # v34.12.0: kb_only members get no live-record injection here either
+    # (the stream path is an LLM-only lane -- no tools -- but grounding used
+    # to leak live rows into the prompt for anyone with the AI toggle).
+    _sl, _ss = _ai_access(email, name)
+    grounded = _chat_ground_message(personality, message, email,
+                                    live=(_sl in ("scoped", "full"))) if personality in CHAT_PERSONALITIES else message
     full_message = _chat_system_prompt(personality, history) + "\n\n" + grounded
     route = _chat_route(message)
     _t0 = time.time()
@@ -21597,10 +21910,11 @@ def aily_chat_stream_route():
     # widget streams, and this route NEVER consulted the deterministic tools --
     # every data question went straight to the model, which guessed from a stale
     # KB and invented ticket numbers. Run the tool FIRST, exactly like /api/chat.
-    if route.get("intent") not in ("qa", "explain_rule", "pii_request"):
+    if _sl in ("scoped", "full") and route.get("intent") not in ("qa", "explain_rule", "pii_request"):
         _tool_reply = None
         try:
-            _tool_reply = _chat_tool_answer(tat, route, message, _chat_agent_identity(email, name))
+            _tool_reply = _chat_tool_answer(tat, route, message, _chat_agent_identity(email, name),
+                                            scope=(_ss or None))
         except Exception:
             _tool_reply = None
         if _tool_reply:
@@ -21615,14 +21929,18 @@ def aily_chat_stream_route():
     # v34.8.0: the tool could not answer (or it's a free-form data question) --
     # the model must NOT invent numbers/tickets. Hand it the live summary it can
     # quote, and forbid fabrication.
-    try:
-        _live = _query_tickets(tat, message, want_acm_hunting=False, want_group="acm")
-        if _live:
-            message = (message + "\n\n[LIVE TABLE -- the only numbers you may quote. "
-                       "If a ticket number is not listed here, do NOT mention it. "
-                       "Never invent ticket numbers, counts, or ACM names.]\n" + _live)
-    except Exception:
-        pass
+    # v34.12.0: scoped/full only (kb_only must never see live rows), and the
+    # member's scope filters what the model is allowed to quote.
+    if _sl in ("scoped", "full"):
+        try:
+            _live = _query_tickets(tat, message, want_acm_hunting=False, want_group="acm",
+                                   scope=(_ss or None))
+            if _live:
+                message = (message + "\n\n[LIVE TABLE -- the only numbers you may quote. "
+                           "If a ticket number is not listed here, do NOT mention it. "
+                           "Never invent ticket numbers, counts, or ACM names.]\n" + _live)
+        except Exception:
+            pass
     _chat_history_append(email, session_id, "user", message)
 
     def _gen():
