@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.14.1 crm-group-links 2026-12-18"
+XENA_BUILD = "v34.14.2 crm-group-gmdedupe 2026-12-18"
 PROMPT_VERSION = "v34.12.1"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -12468,9 +12468,14 @@ def _crm_enrich_row(row, idx):
                 jc = idx["by_rid"].get(j)
                 if jc and jc["uid"] and jc["uid"] not in admins:
                     admins.append(jc["uid"])
+    # v34.14.2: dedupe against the payload's OWN GM formula values too — the
+    # base puts an included senior in GM4 (juniors in GM3+), so blindly
+    # filling the first empty slot duplicated the senior into GM3 as well.
+    existing_gm = {row.get(k) for k in ("gm1", "gm2", "gm3", "gm4", "gm5") if row.get(k)}
     for i, key in enumerate(("gm1", "gm2", "gm3", "gm4", "gm5")):
-        if not row.get(key) and i < len(admins):
+        if not row.get(key) and i < len(admins) and admins[i] not in existing_gm:
             row[key] = admins[i]
+            existing_gm.add(admins[i])
 
 
 @app.route('/api/crm-groups', methods=['GET'])
