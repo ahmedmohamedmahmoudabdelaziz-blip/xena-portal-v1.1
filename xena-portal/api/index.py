@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.13.3 crm-group-contacts 2026-12-18"
+XENA_BUILD = "v34.13.4 crm-group-admins 2026-12-18"
 PROMPT_VERSION = "v34.12.1"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -12429,6 +12429,38 @@ def _crm_enrich_row(row, idx):
     owner = idx["region_owner"].get(region)
     if owner:
         row["owner_name"] = owner["name"]
+
+    # v34.13.4: group-admin chain per Ahmed's spec (the "Recommondation for
+    # Audition to create groups" sheet):
+    #   GM1 = region leader UID
+    #   GM2 = the ACM's own UID (skipped when the ACM IS the region leader,
+    #         e.g. Nabeel/Holy handling a ticket themselves)
+    #   GM3+ = for a senior ACM: his junior ACMs — only when the ticket's
+    #          "Include Junior?" = Approve; for a Junior ACM: his senior —
+    #          only when "Include Senior?" = Approve. Anything not approved
+    #          is simply not included.
+    # Payload formula values win: only empty GM slots are filled, in order.
+    leader_uid = leader["uid"] if leader else ""
+    admins = []
+    if leader_uid:
+        admins.append(leader_uid)
+    if acm and acm["uid"] and acm["uid"] not in admins:
+        admins.append(acm["uid"])
+    if acm:
+        inc_senior = normalize_key(row.get("include_senior") or "") == "approve"
+        inc_junior = normalize_key(row.get("include_junior") or "") == "approve"
+        if inc_senior and acm["senior_rids"]:
+            s = idx["by_rid"].get(acm["senior_rids"][0])
+            if s and s["uid"] and s["uid"] not in admins:
+                admins.append(s["uid"])
+        if inc_junior:
+            for j in acm["junior_rids"]:
+                jc = idx["by_rid"].get(j)
+                if jc and jc["uid"] and jc["uid"] not in admins:
+                    admins.append(jc["uid"])
+    for i, key in enumerate(("gm1", "gm2", "gm3", "gm4", "gm5")):
+        if not row.get(key) and i < len(admins):
+            row[key] = admins[i]
 
 
 @app.route('/api/crm-groups', methods=['GET'])
