@@ -375,7 +375,7 @@ def _inject_shots(card, shot_keys_str, note_str=None, max_show=6, max_notes=5):
             content += ("\n<font color='nht_muted'>\u2026 %d earlier note(s) "
                         "in the case record</font>" % hidden)
         block.append({"tag": "markdown", "content": content})
-    insert_at = max(len(elems) - 1, 0)   # before the footer line
+    insert_at = max(len(elems) - 2, 0)   # before the footer; buttons are last
     for i, el in enumerate(block):
         elems.insert(insert_at + i, el)
     return card
@@ -398,20 +398,32 @@ def _form_url(case_no):
     return FORM_SHARE_URL + "?prefill_" + quote("案件号 Case No") + "=" + quote(case_no or "")
 
 
-# Per-state translucent tile tints (custom RGBA tokens, light/dark mode) -
-# hue-matched to the banner gradient of each state.
-# State -> (header template, title prefix, status pill, pill color).
-# People should read the state from the chat list before opening the card.
+# v34.14.3: card shape mirrors the NHT console handover card (owner's
+# reference design): colored header + subtitle, 2-column fact grid,
+# bold guidance block, Approve / Reject / Open case button row.
+# State -> header template color.
 _STATE_STYLE = {
-    "pending":   ("violet", "\U0001f501 Response needed", "Open", "violet"),
-    "reminder":  ("orange", "\u23f0 Reminder", "Open", "orange"),
-    "confirmed": ("green",  "\u2705 Confirmed", "Confirmed", "green"),
-    "rejected":  ("red",    "\u26a0\ufe0f Rejected", "Rejected", "red"),
-    "expired":   ("grey",   "\u23f1\ufe0f Expired", "Expired", "neutral"),
+    "pending":   "turquoise",
+    "reminder":  "orange",
+    "confirmed": "green",
+    "rejected":  "red",
+    "expired":   "grey",
 }
 
 _MUTED_STYLE = {"color": {"nht_muted": {"light_mode": "#6B7280",
                                         "dark_mode": "#9AA4B2"}}}
+
+# Stage -> flow phrase for the header subtitle.
+_STAGE_FLOW = {
+    "Awaiting Payment": "execute payment / gift flow",
+    "Awaiting Gift": "execute gift flow",
+}
+
+# Current Agency Decision -> suffix on the paying-agency guidance line.
+_DECISION_SUFFIX = {
+    "Accepted": "(CURRENT agency approved it)",
+    "Rejected": "(CURRENT agency declined it)",
+}
 
 
 def _num_txt(fields, fid):
@@ -422,13 +434,44 @@ def _num_txt(fields, fid):
     return _txt(fields, fid, "")
 
 
-def _header(state, case_no):
-    template, title_word, pill, pill_color = _STATE_STYLE[state]
-    return {"template": template,
-            "title": {"tag": "plain_text",
-                      "content": "%s \u00b7 %s" % (title_word, case_no)},
-            "text_tag_list": [{"tag": "text_tag", "color": pill_color,
-                               "text": {"tag": "plain_text", "content": pill}}]}
+def _fmt_int(v):
+    """100000 -> '100,000'; empty/non-numeric passes through."""
+    if v in (None, ""):
+        return ""
+    try:
+        return "{:,}".format(int(float(str(v).replace(",", ""))))
+    except (TypeError, ValueError):
+        return str(v)
+
+
+def _grid_cell(label, value):
+    """Fact-grid cell: muted caps label above a bold value."""
+    return {"tag": "markdown",
+            "content": "<font color='nht_muted'>%s</font>\n**%s**" % (label, value)}
+
+
+def _grid_row(pairs):
+    """One row of the 2-column fact grid."""
+    return {"tag": "column_set", "flex_mode": "none", "columns": [
+        {"tag": "column", "width": "weight", "weight": 1,
+         "elements": [_grid_cell(label, value)]} for label, value in pairs]}
+
+
+def _open_case_button(record_id):
+    url = ("https://micoworld.feishu.cn/base/%s?table=%s&record=%s"
+           % (BASE_TOKEN, TABLE_ID, record_id))
+    return {"tag": "button", "type": "default", "name": "btn_open_case",
+            "text": {"tag": "plain_text", "content": "Open case"},
+            "behaviors": [{"type": "open_url", "value": {"url": url}}]}
+
+
+def _header(state, case_no, subtitle=None):
+    h = {"template": _STATE_STYLE[state],
+         "title": {"tag": "plain_text",
+                   "content": "NHT \u00b7 Host Transfer Handover"}}
+    if subtitle:
+        h["subtitle"] = {"tag": "plain_text", "content": subtitle}
+    return h
 
 
 def _action_button(name, label, btype, record_id, case_no, action):
@@ -450,41 +493,59 @@ def build_card(record_id, fields):
     case_no = _txt(fields, "Case No", record_id)
     host_id = _num_txt(fields, "host_user_id") or _txt(fields, "Norm host ID", "\u2014")
     current = _txt(fields, "Norm current agency", "\u2014")
-    inviting = _txt(fields, "Norm inviting agency", "\u2014")
-    paid_by = _txt(fields, "Paid By", "") or "\u2014"
+    amount = _fmt_int(_num_txt(fields, "Buyout Price")) or "\u2014"
+    tier = _txt(fields, "Price Tier", "\u2014")
+    region = _txt(fields, "Region", "\u2014")
+    stage = _txt(fields, "Stage", "\u2014")
+    fee = _txt(fields, "Fee status", "") or "\u2014"
+    decision = _txt(fields, "Current Agency Decision", "")
+    suffix = _DECISION_SUFFIX.get(decision, "(awaiting CURRENT agency approval)")
+    op_note = _txt(fields, "Decision note", "")
+    flow = _STAGE_FLOW.get(stage) or (
+        stage if stage != "\u2014" else "execute payment / gift flow")
     ts_str = time.strftime("%Y-%m-%d %H:%M", time.gmtime(time.time() + 8 * 3600))
 
     elements = [
-        # The transfer as one visual route.
-        {"tag": "markdown", "content": "**%s**" % host_id},
+        _grid_row([("CASE NO", case_no), ("HOST ID", host_id)]),
+        _grid_row([("PAYING AGENCY", current),
+                   ("REQUESTED GIFT AMOUNT", amount)]),
+        _grid_row([("TIER", tier), ("REGION", region)]),
         {"tag": "markdown",
-         "content": "**%s** \u279c **%s**" % (current, inviting)},
-        _fact_lines([("Case", case_no),
-                     ("Host ID", host_id),
-                     ("Host nickname", _txt(fields, "Norm host nickname", "")),
-                     ("Region", _txt(fields, "Region", "")),
-                     ("Request type", _txt(fields, "Request type", "")),
-                     ("Stage", _txt(fields, "Stage", "")),
-                     ("Deposit paid by", paid_by)]),
+         "content": "<font color='nht_muted'>STAGE</font>\n**%s**" % stage},
+        {"tag": "hr"},
+        {"tag": "markdown", "content": "\n".join([
+            "**Case: %s \u00b7 Stage: %s**" % (case_no, stage),
+            ("**Paying agency: %s \u2014 the ONLY agency charged for "
+             "this payment %s.**" % (current, suffix)),
+            "**Promise fee: %s**" % fee,
+        ])},
     ]
+    if op_note:
+        elements.append({"tag": "markdown",
+                         "content": ("<font color='nht_muted'>Note from "
+                                     "operator: %s</font>" % op_note)})
+    elements.append({"tag": "markdown",
+                     "content": ("<font color='nht_muted'>NHT bot \u00b7 sent %s "
+                                 "(UTC+8) \u00b7 reply to this card to add "
+                                 "notes</font>" % ts_str)})
     elements.append({"tag": "column_set", "flex_mode": "none", "columns": [
         {"tag": "column", "width": "weight", "weight": 1, "elements": [
-            _action_button("btn_confirm",
-                           "\u2705 Confirm transfer to %s" % inviting,
-                           "primary", record_id, case_no, "confirm"),
-            _action_button("btn_reject", "\u2716 Reject",
-                           "default", record_id, case_no, "reject")]}]})
-    elements.append({"tag": "markdown",
-                     "content": ("<font color='nht_muted'>\U0001f4ce Reply to this "
-                                 "card to add notes \u00b7 sent %s (UTC+8)</font>"
-                                 % ts_str)})
+            _action_button("btn_confirm", "Approve",
+                           "primary", record_id, case_no, "confirm")]},
+        {"tag": "column", "width": "weight", "weight": 1, "elements": [
+            _action_button("btn_reject", "Reject",
+                           "default", record_id, case_no, "reject")]},
+        {"tag": "column", "width": "weight", "weight": 1, "elements": [
+            _open_case_button(record_id)]},
+    ]})
 
     return {
         "schema": "2.0",
         "config": {"update_multi": True, "wide_screen_mode": True,
                    "style": _MUTED_STYLE,
                    "summary": {"content": "[NHT] %s \u00b7 Response needed" % case_no}},
-        "header": _header("pending", case_no),
+        "header": _header("pending", case_no,
+                          "Case %s \u2014 %s" % (case_no, flow)),
         "body": {"elements": elements},
     }
 
@@ -504,19 +565,23 @@ def build_result_card(record_id, case_no, decision_key, actor, reason, ts_str):
         elements.append({"tag": "markdown",
                          "content": "<font color='nht_muted'>Reason: %s</font>"
                                     % reason})
+    elements.append({"tag": "markdown",
+                     "content": ("<font color='nht_muted'>NHT bot \u00b7 reply "
+                                 "to this card to add notes</font>")})
     elements.append({"tag": "column_set", "flex_mode": "none", "columns": [
         {"tag": "column", "width": "weight", "weight": 1, "elements": [
             _action_button("btn_undo", "\u21a9\ufe0f Undo (misclick)",
-                           "default", record_id, case_no, "undo")]}]})
-    elements.append({"tag": "markdown",
-                     "content": ("<font color='nht_muted'>\U0001f4ce Reply to this "
-                                 "card to add notes \u00b7 NHT console</font>")})
+                           "default", record_id, case_no, "undo")]},
+        {"tag": "column", "width": "weight", "weight": 1, "elements": [
+            _open_case_button(record_id)]},
+    ]})
     return {
         "schema": "2.0",
         "config": {"update_multi": True, "wide_screen_mode": True,
                    "style": _MUTED_STYLE,
                    "summary": {"content": "[NHT] %s \u00b7 %s" % (case_no, word)}},
-        "header": _header(state, case_no),
+        "header": _header(state, case_no,
+                          "Case %s \u2014 %s" % (case_no, word)),
         "body": {"elements": elements},
     }
 
@@ -907,7 +972,7 @@ class NHTBot:
             else:
                 card = build_card(rid, fields)
             elems = card.get("body", {}).get("elements", [])
-            insert_at = 1 if elems else 0
+            insert_at = 0  # straight under the header, above the fact grid
             elems.insert(insert_at, {"tag": "markdown",
                                      "content": "\U0001f4f7 **%d screenshot(s) attached**" % len(img_keys)})
             for i, k in enumerate(img_keys):
@@ -1117,7 +1182,7 @@ class NHTBot:
                 else:
                     card = build_card(rid, fields)
                 elems = card.get("body", {}).get("elements", [])
-                insert_at = 1 if elems else 0
+                insert_at = 0  # straight under the header, above the fact grid
                 elems.insert(insert_at, {"tag": "markdown",
                                          "content": "\U0001f4f7 **%d screenshot(s) attached**" % len(img_keys)})
                 for i, k in enumerate(img_keys):
