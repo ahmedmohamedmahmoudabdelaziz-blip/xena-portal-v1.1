@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.14.0 nht-reply-bot-restore 2026-12-18"
+XENA_BUILD = "v34.14.1 crm-group-links 2026-12-18"
 PROMPT_VERSION = "v34.12.1"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -12312,11 +12312,21 @@ def _crm_group_row(item):
 #                           the senior's "Juniors" back-link lists them. ═══
 
 def _crm_link_rids(field_data):
-    """Raw link-field value -> [record_id, ...]."""
+    """Raw link-field value -> [record_id, ...]. The API wraps links in a
+    LIST of {record_ids, table_id, text_arr} dicts (one entry per link),
+    with record_ids possibly null — both shapes handled. (v34.14.1: the
+    v34.13.3 dict-only version silently dropped every senior/junior link.)"""
+    out = []
     if isinstance(field_data, dict):
-        rids = field_data.get("record_ids") or field_data.get("link_record_ids") or []
-        return [r for r in rids if isinstance(r, str)]
-    return []
+        field_data = [field_data]
+    if isinstance(field_data, list):
+        for item in field_data:
+            if not isinstance(item, dict):
+                continue
+            for rid in (item.get("record_ids") or item.get("link_record_ids") or []):
+                if isinstance(rid, str):
+                    out.append(rid)
+    return out
 
 
 def _crm_uid_text(v):
