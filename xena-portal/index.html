@@ -31054,7 +31054,7 @@ document.addEventListener('keydown', function(e){
     if(drawer&&drawer.classList.contains('open')) drawer.classList.remove('open');
 });
 
-window.SAM19_BUILD='v34.13.0 ai-lessons-ui 2026-12-17';
+window.SAM19_BUILD='v34.13.1 kb-owner-miaoda 2026-12-18';
 (function(){
 if(window.__sam19)return;window.__sam19=true;
 
@@ -33861,7 +33861,19 @@ function renderChips(){
   if(ec){ ec.innerHTML = ''; chips.slice(0,3).forEach(function(c){ ec.appendChild(mk(c)); }); }
   if(typeof xaCtxUpdate === 'function'){ xaCtxUpdate(); }
 }
+/* v34.13.1 (Ahmed, Option B): the KB pipeline is owned by the Miaoda app
+   (Phase 2, 30-min cron) -- the portal no longer mirrors it, so the
+   "KB still syncing" degrade banner / Syncing pill / Build+Reset controls
+   are retired. The Aily-side KB the assistant actually reads stays fresh
+   via Miaoda. Rollback = flip this flag to true. */
+var XA_KB_PORTAL_PIPELINE = false;
 function xaFreshness(){
+  if(!XA_KB_PORTAL_PIPELINE){
+    xaSyncPill('KB live', false);
+    var hint0 = document.getElementById('xaChatHint');
+    if(hint0){ hint0.textContent = 'AI answers from the live knowledge base · voice supported'; }
+    return;
+  }
   fetch('/api/knowledge/freshness', {headers:{'X-User-Name':loggedUser,'X-User-Email':loggedEmail}})
     .then(function(r){ return r.ok ? r.json() : null; })
     .then(function(d){
