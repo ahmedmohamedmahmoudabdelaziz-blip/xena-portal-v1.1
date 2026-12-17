@@ -141,6 +141,7 @@ window.xenaTrace = function () {
     <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/chartjs-plugin-datalabels@2"></script>
     <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/exceljs@4.4.0/dist/exceljs.min.js"></script>
     <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
     <link href="https://fonts.googleapis.com/css2?family=Inter:wght@300;400;500;600;700&family=Yuji+Syuku&family=Shippori+Mincho:wght@700;800&family=Space+Grotesk:wght@500;600;700&family=JetBrains+Mono:wght@400;600&display=swap" rel="stylesheet">
     <!-- SAMURAI_ASSET_VERSION: bump this (and the matching literal in playSamuraiIntro()
@@ -16203,8 +16204,23 @@ const CRM_GROUP_INSTRUCTION_1 = '填写说明：群名称、群主、用户1 必
 const CRM_GROUP_INSTRUCTION_2 = '群主、管理员1～管理员5 填运营邮箱或运营官方号 ID；用户1～用户5 填需加入群的用户账号 ID。请勿修改第 3 行表头，从第 4 行起逐行填写，每行一个群。';
 const CRM_GROUP_HEADERS = ['群名称', '群主', '管理员1', '管理员2', '管理员3', '管理员4', '管理员5', '用户1', '用户2', '用户3', '用户4', '用户5'];
 
-function crmExportGroup() {
+// v34.14.3: CRM exports moved to ExcelJS (styles) — Ahmed: "why the sheet
+// is not exactly as i give to you?". His batch_create_groups.xlsx template
+// merges A1:L1 / A2:L2 with red bold instructions (row heights 24 / 36) and
+// a filled bold header row (D9E1F2); SheetJS CE can't write styles. Every
+// other export in the portal still uses SheetJS.
+function _crmExcelDownload(buf, name) {
+    const blob = new Blob([buf], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob);
+    a.download = name;
+    a.click();
+    URL.revokeObjectURL(a.href);
+}
+
+async function crmExportGroup() {
     if (!CRM_ROWS.length) { ToastManager.show('Nothing to export — run Search first.', 'warning'); return; }
+    if (!window.ExcelJS) { ToastManager.show('Excel library not loaded.', 'warning'); return; }
     const dataRows = CRM_ROWS.map(r => [
         r.group_name || '',
         _crmNum(r.owner_uid),
@@ -16215,32 +16231,53 @@ function crmExportGroup() {
     // over into numbered part files when the queue is bigger.
     const chunks = [];
     for (let i = 0; i < dataRows.length; i += 100) chunks.push(dataRows.slice(i, i + 100));
-    chunks.forEach((chunk, idx) => {
-        const aoa = [
-            [CRM_GROUP_INSTRUCTION_1],
-            [CRM_GROUP_INSTRUCTION_2],
-            CRM_GROUP_HEADERS.slice(),
-            ...chunk
-        ];
-        const ws = XLSX.utils.aoa_to_sheet(aoa);
-        ws['!cols'] = [{ wch: 18 }];  // template column-A width
-        const wb = XLSX.utils.book_new();
-        XLSX.utils.book_append_sheet(wb, ws, 'Sheet1');
-        XLSX.writeFile(wb, chunks.length === 1 ? 'batch_create_groups.xlsx' : `batch_create_groups_${idx + 1}.xlsx`);
-    });
+    for (let idx = 0; idx < chunks.length; idx++) {
+        const wb = new ExcelJS.Workbook();
+        const ws = wb.addWorksheet('Sheet1');
+        ws.columns = [{ width: 18 }];  // template column-A width
+        // Ahmed's template, style-exact: merged red-bold instruction rows.
+        ws.mergeCells('A1:L1');
+        ws.getCell('A1').value = CRM_GROUP_INSTRUCTION_1;
+        ws.getCell('A1').font = { bold: true, color: { argb: 'FFFF0000' } };
+        ws.getCell('A1').alignment = { vertical: 'middle' };
+        ws.getRow(1).height = 24;
+        ws.mergeCells('A2:L2');
+        ws.getCell('A2').value = CRM_GROUP_INSTRUCTION_2;
+        ws.getCell('A2').font = { bold: true, color: { argb: 'FFFF0000' } };
+        ws.getCell('A2').alignment = { vertical: 'middle' };
+        ws.getRow(2).height = 36;
+        const head = ws.getRow(3);
+        head.values = CRM_GROUP_HEADERS.slice();
+        head.eachCell(c => {
+            c.font = { bold: true };
+            c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFD9E1F2' } };
+        });
+        chunks[idx].forEach(r => ws.addRow(r));
+        const buf = await wb.xlsx.writeBuffer();
+        _crmExcelDownload(buf, chunks.length === 1 ? 'batch_create_groups.xlsx' : `batch_create_groups_${idx + 1}.xlsx`);
+    }
     ToastManager.show(`⬇ create-group sheet${chunks.length > 1 ? 's' : ''} downloaded — ${CRM_ROWS.length} group${CRM_ROWS.length === 1 ? '' : 's'} across ${chunks.length} file${chunks.length > 1 ? 's' : ''}.`, 'success');
 }
 
-function crmExportBind() {
+async function crmExportBind() {
     if (!CRM_ROWS.length) { ToastManager.show('Nothing to export — run Search first.', 'warning'); return; }
-    const aoa = [
-        ['ID', 'Manager Email'],
-        ...CRM_ROWS.map(r => [_crmNum(r.manager_id), r.acm_email || ''])
-    ];
-    const ws = XLSX.utils.aoa_to_sheet(aoa);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'Sheet1');
-    XLSX.writeFile(wb, 'bind_user_to_acm.xlsx');
+    if (!window.ExcelJS) { ToastManager.show('Excel library not loaded.', 'warning'); return; }
+    const wb = new ExcelJS.Workbook();
+    const ws = wb.addWorksheet('Sheet1');
+    ws.columns = [{ width: 9.69 }, { width: 27.09 }];  // Ahmed's bind template widths
+    const head = ws.getRow(1);
+    head.values = ['ID', 'Manager Email'];
+    head.height = 33;  // his template's header-row height
+    head.eachCell(c => { c.font = { bold: true }; });
+    CRM_ROWS.forEach(r => {
+        const row = ws.addRow([_crmNum(r.manager_id), r.acm_email || '']);
+        if (r.acm_email) {  // blue underlined like his template's sample row
+            row.getCell(2).value = { text: r.acm_email, hyperlink: 'mailto:' + r.acm_email };
+            row.getCell(2).font = { color: { argb: 'FF0000FF' }, underline: true };
+        }
+    });
+    const buf = await wb.xlsx.writeBuffer();
+    _crmExcelDownload(buf, 'bind_user_to_acm.xlsx');
     ToastManager.show(`⬇ bind-ACM sheet downloaded — ${CRM_ROWS.length} user${CRM_ROWS.length === 1 ? '' : 's'}.`, 'success');
 }
 
@@ -31332,7 +31369,7 @@ document.addEventListener('keydown', function(e){
     if(drawer&&drawer.classList.contains('open')) drawer.classList.remove('open');
 });
 
-window.SAM19_BUILD='v34.14.2 crm-group-gmdedupe 2026-12-18';
+window.SAM19_BUILD='v34.14.3 crm-group-export-style 2026-12-18';
 (function(){
 if(window.__sam19)return;window.__sam19=true;
 
