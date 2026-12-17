@@ -6542,7 +6542,7 @@ html{background:var(--bg);min-height:100%}
                                 <th>ID</th><th>Group Name</th><th>Region</th><th>Agency Code</th>
                                 <th>Manager ID</th><th>Owner UID</th>
                                 <th>GM1</th><th>GM2</th><th>GM3</th><th>GM4</th>
-                                <th>ACM Name</th><th>ACM Email</th><th>Bot Ready</th>
+                                <th>ACM Name</th><th>ACM Email</th><th title="Regional admin for this region, from the Contacts table">Region Leader</th><th title="For a Junior ACM: its supervising senior ACM. For a senior ACM: its juniors. From the Contacts table">Senior / Juniors</th><th>Bot Ready</th>
                                 <th class="rw-ck-col" title="Select all"><input type="checkbox" class="rw-ck" id="crmAll" onchange="crmToggleAll(this)"></th>
                             </tr></thead>
                             <tbody id="crmTbody"></tbody>
@@ -16063,6 +16063,12 @@ async function crmSearch() {
         if (countEl) countEl.textContent = CRM_ROWS.length
             ? `${CRM_ROWS.length} group${CRM_ROWS.length === 1 ? '' : 's'} waiting to be created.`
             : 'Nothing waiting to be created right now. 🎉';
+        // v34.13.3: ACM emails / region leaders / seniors come from the
+        // Contacts table — if that join failed, say so instead of shipping
+        // silently blank people columns.
+        if (data.contacts_status) {
+            ToastManager.show('⚠️ Contacts lookup failed (' + data.contacts_status + ') — ACM emails, region leaders and seniors may be blank.', 'warning', 7000);
+        }
         crmRender();
     } catch (e) {
         if (countEl) countEl.textContent = 'Search failed — please try again.';
@@ -16084,14 +16090,17 @@ function crmRender() {
     card.style.display = '';
     tbody.innerHTML = CRM_ROWS.map(r => {
         const rid = escHtml(r.record_id || '');
+        // v34.13.3: senior↔junior chain from Contacts — a Junior ACM shows
+        // "↑ <senior>", a senior ACM with juniors shows "↓ <juniors>".
+        const sj = r.senior_name ? `↑ ${r.senior_name}` : (r.junior_names ? `↓ ${r.junior_names}` : '');
         return `<tr data-rid="${rid}">
             ${_crmCell(r.id)}${_crmCell(r.group_name)}${_crmCell(r.region)}${_crmCell(r.agency_code)}
             ${_crmCell(r.manager_id)}${_crmCell(r.owner_uid)}
             ${_crmCell(r.gm1)}${_crmCell(r.gm2)}${_crmCell(r.gm3)}${_crmCell(r.gm4)}
-            ${_crmCell(r.acm_name)}${_crmCell(r.acm_email)}${_crmCell(r.bot_ready)}
+            ${_crmCell(r.acm_name)}${_crmCell(r.acm_email)}${_crmCell(r.region_leader_name)}${_crmCell(sj)}${_crmCell(r.bot_ready)}
             <td class="rw-ck-col"><input type="checkbox" class="rw-ck crm-ck" onchange="crmRowToggle(this)"></td>
         </tr>`;
-    }).join('') || `<tr><td colspan="14" class="rw-empty">🎉 Nothing pending here.</td></tr>`;
+    }).join('') || `<tr><td colspan="16" class="rw-empty">🎉 Nothing pending here.</td></tr>`;
     const badge = document.getElementById('crmBadge');
     if (badge) badge.textContent = CRM_ROWS.length;
     const expG = document.getElementById('crmExpGroup');
@@ -16155,7 +16164,7 @@ async function crmMark() {
         if (badge) badge.textContent = left;
         if (!left) {
             const tbody = document.getElementById('crmTbody');
-            if (tbody) tbody.innerHTML = `<tr><td colspan="14" class="rw-empty">🎉 Nothing pending here.</td></tr>`;
+            if (tbody) tbody.innerHTML = `<tr><td colspan="16" class="rw-empty">🎉 Nothing pending here.</td></tr>`;
             const expG = document.getElementById('crmExpGroup');
             const expB = document.getElementById('crmExpBind');
             if (expG) expG.disabled = true;
@@ -31323,7 +31332,7 @@ document.addEventListener('keydown', function(e){
     if(drawer&&drawer.classList.contains('open')) drawer.classList.remove('open');
 });
 
-window.SAM19_BUILD='v34.13.2 crm-group-tab 2026-12-18';
+window.SAM19_BUILD='v34.13.3 crm-group-contacts 2026-12-18';
 (function(){
 if(window.__sam19)return;window.__sam19=true;
 

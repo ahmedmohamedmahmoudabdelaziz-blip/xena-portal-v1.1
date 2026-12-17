@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.13.2 crm-group-tab 2026-12-18"
+XENA_BUILD = "v34.13.3 crm-group-contacts 2026-12-18"
 PROMPT_VERSION = "v34.12.1"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -12249,6 +12249,7 @@ def rewards_mark():
 # open (the frontend Search button fires the only fetch), UAT-first writes
 # with tenant fallback, chunk-100 batch_update. ═══════════════════════════
 GROUP_PAYLOAD_TABLE_ID = "tblNGr7JsPRHGzVD"  # "Group Payload" — South Asia Audition Team base
+CONTACTS_TABLE_ID = "tbl41njw2x5qDh2P"       # "Contacts" — org directory: Owners / regional admins / ACMs / Junior ACMs
 
 # Payload columns the tab renders / exports (all pre-computed, so the plain
 # list endpoint alone returns a fully flattened dataset — no joins needed).
@@ -12298,6 +12299,138 @@ def _crm_group_row(item):
     return row
 
 
+# ═══ v34.13.3: Contacts enrichment (Ahmed: "why the manager mail is not
+# linked or the acm or the region leader or the seniors ??? ... this info is
+# already in the contact table"). The payload's formulas can only walk the
+# Request link into the Grand Table — and tickets carry no emails — so the
+# people columns (ACM email/uid, region leader, senior↔junior) resolve here
+# by joining the Contacts directory at read time. Org logic encoded:
+#   • Is group owner      → the region's group owner (payload Owner UID)
+#   • Is regional admin   → the region leader for that region (payload GM1)
+#   • Role contains ACM   → bind target; "Manager Email" = this ACM's Email
+#   • Role = Junior ACM   → "Senior" link points at its supervising ACM;
+#                           the senior's "Juniors" back-link lists them. ═══
+
+def _crm_link_rids(field_data):
+    """Raw link-field value -> [record_id, ...]."""
+    if isinstance(field_data, dict):
+        rids = field_data.get("record_ids") or field_data.get("link_record_ids") or []
+        return [r for r in rids if isinstance(r, str)]
+    return []
+
+
+def _crm_uid_text(v):
+    """Number fields arrive as float sometimes; UIDs must stay integer text."""
+    if isinstance(v, bool):
+        return ""
+    if isinstance(v, (int, float)):
+        return str(int(v)) if float(v).is_integer() else str(v)
+    return extract_field_text(v).strip()
+
+
+def _crm_contacts_fetch(tat, deadline):
+    """Read the Contacts directory once and index it four ways: by_name
+    (normalized) for the ACM lookup, region_leader / region_owner per region
+    code, and by_rid so Senior/Juniors links can be walked. Returns
+    (index, stop_reason); stop_reason '' means the join is fully usable."""
+    idx = {"by_name": {}, "by_rid": {}, "region_leader": {}, "region_owner": {}}
+    url = f"https://open.feishu.cn/open-apis/bitable/v1/apps/{BASE_ID}/tables/{CONTACTS_TABLE_ID}/records"
+    headers = {"Authorization": f"Bearer {tat}"}
+    items, stop_reason = [], ""
+    page_token = None
+    for _ in range(4):  # the directory is tens of rows; 4*500 is generous
+        if time.time() >= deadline:
+            stop_reason = "contacts_time_budget_exceeded"
+            break
+        params = {"page_size": 500}
+        if page_token:
+            params["page_token"] = page_token
+        try:
+            resp = feishu_session.get(url, headers=headers, params=params,
+                                      timeout=max(3, min(15, deadline - time.time())))
+            data = resp.json()
+        except Exception as e:
+            stop_reason = str(e)
+            break
+        if data.get("code") != 0:
+            stop_reason = f"contacts {data.get('code')}: {data.get('msg')}"
+            break
+        block = data.get("data", {})
+        items.extend(block.get("items", []))
+        page_token = block.get("page_token")
+        if not page_token or not block.get("has_more", False):
+            break
+    else:
+        stop_reason = "contacts_page_ceiling_reached"
+
+    return _crm_contacts_index(items), stop_reason
+
+
+def _crm_contacts_index(items):
+    """Pure parser: raw Contacts records -> the four lookup indexes. Kept
+    separate from the HTTP walk so the org logic is unit-testable."""
+    idx = {"by_name": {}, "by_rid": {}, "region_leader": {}, "region_owner": {}}
+    for it in items:
+        f = it.get("fields", {})
+        c = {
+            "rid": it.get("record_id"),
+            "name": extract_field_text(get_field_local(f, "Name")).strip(),
+            "email": extract_field_text(get_field_local(f, "Email")).strip(),
+            "uid": _crm_uid_text(get_field_local(f, "Xena UID")),
+            "role": extract_field_list(get_field_local(f, "Role")),
+            "regions": extract_field_list(get_field_local(f, "Regions")),
+            "is_owner": bool(get_field_local(f, "Is group owner")),
+            "is_regional_admin": bool(get_field_local(f, "Is regional admin")),
+            "senior_rids": _crm_link_rids(get_field_local(f, "Senior")),
+            "junior_rids": _crm_link_rids(get_field_local(f, "Juniors")),
+        }
+        if not c["rid"] or not c["name"]:
+            continue
+        idx["by_rid"][c["rid"]] = c
+        idx["by_name"].setdefault(normalize_key(c["name"]), c)
+        for reg in c["regions"]:
+            if c["is_owner"]:
+                idx["region_owner"].setdefault(reg, c)
+            if c["is_regional_admin"]:
+                idx["region_leader"].setdefault(reg, c)
+    return idx
+
+
+def _crm_enrich_row(row, idx):
+    """Fill the Contacts-sourced people columns on one payload row. Never
+    overwrites a non-empty payload value — if the base later links Contacts
+    itself, its formula wins. Match key for the ACM is the display name;
+    owner/leader are scoped by the row's region code."""
+    for k in ("acm_role", "senior_name", "senior_email", "junior_names",
+              "region_leader_name", "region_leader_email", "region_leader_uid",
+              "owner_name"):
+        row.setdefault(k, "")
+    acm = idx["by_name"].get(normalize_key(row.get("acm_name") or ""))
+    if acm:
+        if not row.get("acm_email"):
+            row["acm_email"] = acm["email"]
+        if not row.get("acm_uid"):
+            row["acm_uid"] = acm["uid"]
+        row["acm_role"] = ", ".join(acm["role"])
+        if acm["senior_rids"]:
+            s = idx["by_rid"].get(acm["senior_rids"][0])
+            if s:
+                row["senior_name"] = s["name"]
+                row["senior_email"] = s["email"]
+        if acm["junior_rids"]:
+            row["junior_names"] = ", ".join(
+                idx["by_rid"][j]["name"] for j in acm["junior_rids"] if j in idx["by_rid"])
+    region = (row.get("region") or "").strip()
+    leader = idx["region_leader"].get(region)
+    if leader:
+        row["region_leader_name"] = leader["name"]
+        row["region_leader_email"] = leader["email"]
+        row["region_leader_uid"] = leader["uid"]
+    owner = idx["region_owner"].get(region)
+    if owner:
+        row["owner_name"] = owner["name"]
+
+
 @app.route('/api/crm-groups', methods=['GET'])
 @rate_limit(*RATE_LIMIT_RECORDS)
 def crm_groups_list():
@@ -12343,6 +12476,19 @@ def crm_groups_list():
         stop_reason = "page_ceiling_reached"
 
     rows = [_crm_group_row(it) for it in items]
+
+    # v34.13.3: join the Contacts directory so every row carries its ACM's
+    # email/uid, the region leader and the senior↔junior chain. A Contacts
+    # failure never blocks the queue — rows just ship without the extras and
+    # contacts_status tells the frontend why.
+    contacts_status = ""
+    try:
+        cidx, contacts_status = _crm_contacts_fetch(tat, deadline)
+        for r in rows:
+            _crm_enrich_row(r, cidx)
+    except Exception as e:
+        contacts_status = f"contacts_enrich: {e}"
+
     status_counts = {}
     for r in rows:
         key = r["group_status"] or "(blank)"
@@ -12360,6 +12506,7 @@ def crm_groups_list():
         "status_counts": status_counts,
         "fetch_complete": not stop_reason,
         "stop_reason": stop_reason,
+        "contacts_status": contacts_status,
     })
 
 
