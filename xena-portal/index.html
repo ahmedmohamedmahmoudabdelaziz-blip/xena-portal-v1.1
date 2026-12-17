@@ -4109,6 +4109,11 @@ html{background:var(--bg);min-height:100%}
                          completed Agency/BD Creation requests, gated by the
                          tickets_rewards sub-key (master tickets / admin see it). -->
                     <div class="nav-item" id="nav-rewards" onclick="openInTab('rewards')"><span>🎁 Rewards</span></div>
+                    <!-- v34.13.2 (Ahmed): CRM Group — Group Payload rows with
+                         Group status = Not created, exact-format exports
+                         (create-group / bind-ACM) and select-and-mark-Created.
+                         Same gate as Rewards (master tickets / tickets_rewards). -->
+                    <div class="nav-item" id="nav-crm-group" onclick="openInTab('crm-group')"><span>👥 CRM Group</span></div>
                     <!-- Phase 10.13 (Ahmed): Audit moved here from Submit Request.
                          Its access key is unchanged (submit_audit), only the
                          sidebar placement moved. -->
@@ -6503,6 +6508,49 @@ html{background:var(--bg);min-height:100%}
                 <div id="rwNote" class="rw-note" style="display:none"></div>
             </div>
 
+            <!-- v34.13.2 (Ahmed): CRM Group — the Group Payload queue.
+                 Approved CRM Create Group requests whose Group status is
+                 "Not created", read from the Group Payload sheet (all columns
+                 pre-computed there). The two export buttons download the
+                 upload sheets in their EXACT template format (create-group:
+                 instruction rows + row-3 headers, max 100 groups per file;
+                 bind-ACM: ID / Manager Email). Ticking rows + "Mark Created"
+                 writes Group result = Created on the payload rows; the sheet
+                 workflow then syncs each ticket's Group status. Zero-cost
+                 open: Search fires the only fetch. -->
+            <div id="pg-crm-group" style="display:none">
+                <div class="card" style="margin:0 0 18px">
+                    <div style="display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap">
+                        <div>
+                            <h3 class="ltq-title">👥 CRM Group</h3>
+                            <p class="ltq-subtitle">Approved <b>CRM Create Group</b> requests whose <b>Group status = Not created</b>. Export the two upload sheets, create the groups / bind the ACMs, then tick the rows and <b>Mark Created</b> — it writes <b>Group result = Created</b> and the sheet workflow syncs each ticket.</p>
+                        </div>
+                        <button class="btn btn-primary" id="crmSearchBtn" onclick="crmSearch()">🔍 Search</button>
+                    </div>
+                </div>
+                <div id="crmCount" style="color:var(--text-muted);font-size:.85rem;margin-bottom:12px">Click <b>Search</b> to load the groups waiting to be created.</div>
+                <div class="card rw-card" id="crmCard" style="display:none">
+                    <div class="rw-head">
+                        <div class="rw-title">👥 Groups to create <span class="rw-badge" id="crmBadge">0</span></div>
+                        <button type="button" class="btn btn-outline rw-copy" id="crmExpBind" disabled onclick="crmExportBind()" title="Download the bind-ACM upload sheet (ID / Manager Email) for every listed group">⬇ Export bind-ACM sheet</button>
+                        <button type="button" class="btn btn-outline rw-copy" id="crmExpGroup" disabled onclick="crmExportGroup()" title="Download the batch-create-groups upload sheet (exact template, max 100 groups per file) for every listed group">⬇ Export create-group sheet</button>
+                        <button type="button" class="btn btn-primary rw-apply" id="crmApply" disabled onclick="crmMark()">✓ Mark Created</button>
+                    </div>
+                    <div class="rw-table-wrap">
+                        <table class="rw-table" id="crmTable">
+                            <thead><tr>
+                                <th>ID</th><th>Group Name</th><th>Region</th><th>Agency Code</th>
+                                <th>Manager ID</th><th>Owner UID</th>
+                                <th>GM1</th><th>GM2</th><th>GM3</th><th>GM4</th>
+                                <th>ACM Name</th><th>ACM Email</th><th>Bot Ready</th>
+                                <th class="rw-ck-col" title="Select all"><input type="checkbox" class="rw-ck" id="crmAll" onchange="crmToggleAll(this)"></th>
+                            </tr></thead>
+                            <tbody id="crmTbody"></tbody>
+                        </table>
+                    </div>
+                </div>
+            </div>
+
             <!-- Phase 11 (Ahmed): Audition Status Management — Agent Presence
                  System. One batched write per status change to the Agent Roster
                  (Current Status + Status Change Time + Memory); the native
@@ -7204,6 +7252,7 @@ const pageTitlesMap = {
     'live-tickets': 'Live Ticket Queue',
     'tickets-pending': 'Under Investigation',
     'rewards': 'Rewards',
+    'crm-group': 'CRM Group',
     'admin-preview': 'Preview Agent View',
     'audition-status': 'Audition Status',
     'audition-schedule': 'Audition Schedule',
@@ -7236,6 +7285,7 @@ const zhPageTitlesMap = {
     'live-tickets': '实时工单队列',
     'tickets-pending': '待调查请求',
     'rewards': '奖励',
+    'crm-group': 'CRM 群组',
     'admin-preview': '预览成员视图',
     'admin-lessons': 'AI 经验审核',
     'audition-status': '状态管理',
@@ -7247,7 +7297,7 @@ const zhPageTitlesMap = {
 
 let openTabs = ['welcome'];
 let activeTabId = 'welcome';
-const ALL_PAGES=['pg-welcome','pg-my-work','pg-compare','pg-exchange','pg-agency-target-table','pg-agency','pg-allocator','pg-admin-agents','pg-admin-requests','pg-admin-audit','pg-analytics','pg-points-records','pg-points-table','pg-query','pg-agency-list','pg-new-request','pg-audit','pg-my-requests','pg-live-tickets','pg-ticket-workspace','pg-tickets-pending','pg-admin-preview','pg-audition-status','pg-audition-schedule','pg-audition-attendance','pg-audition-exec','pg-rewards','pg-bind-queue','pg-bind-query','pg-bind-workspace','pg-admin-lessons','pg-chat'];
+const ALL_PAGES=['pg-welcome','pg-my-work','pg-compare','pg-exchange','pg-agency-target-table','pg-agency','pg-allocator','pg-admin-agents','pg-admin-requests','pg-admin-audit','pg-analytics','pg-points-records','pg-points-table','pg-query','pg-agency-list','pg-new-request','pg-audit','pg-my-requests','pg-live-tickets','pg-ticket-workspace','pg-tickets-pending','pg-admin-preview','pg-audition-status','pg-audition-schedule','pg-audition-attendance','pg-audition-exec','pg-rewards','pg-crm-group','pg-bind-queue','pg-bind-query','pg-bind-workspace','pg-admin-lessons','pg-chat'];
 
 function openInTab(page) {
     if (!openTabs.includes(page)) {
@@ -7684,6 +7734,11 @@ function executePageLogic(page) {
         _expandNavGroup('navBodyTickets','navArrTickets');
         // Phase 31: same zero-cost contract as Under Investigation --
         // rwSearch() is the only fetch, fired by the Search button.
+    } else if(page==='crm-group'){
+        document.getElementById('pg-crm-group').style.display='block';
+        _expandNavGroup('navBodyTickets','navArrTickets');
+        // v34.13.2: same zero-cost contract as Rewards -- crmSearch() is the
+        // only fetch, fired by the Search button.
     } else if(page==='admin-preview'){
         document.getElementById('pg-admin-preview').style.display='block';
         _expandNavGroup('navBodyAdmin','navArrAdmin');
@@ -15981,6 +16036,205 @@ async function rwMark(key) {
     }
 }
 
+// ─── v34.13.2: CRM Group ───
+// Ahmed: "new tab caled CRM Group under Ticket queue ... export 2 export
+// sheet one related to bind acm with the user and second create group need
+// it to be same formate exctly samer head name and so on ... fill with the
+// requests that their Group status is Not created and i can selected
+// request that their stauts is not created and mark them as Created
+// (Simliar to how rewards)". Data source = the Group Payload table (every
+// column pre-computed by formula, so one read is a fully flattened
+// dataset). Marking writes Group result=Created via /api/crm-groups/mark;
+// the sheet workflow then syncs each ticket's Group status. Exports are
+// built client-side with the already-loaded SheetJS and mirror Ahmed's two
+// templates byte-for-byte on headers/instructions.
+let CRM_ROWS = [];
+
+async function crmSearch() {
+    const btn = document.getElementById('crmSearchBtn');
+    const countEl = document.getElementById('crmCount');
+    if (btn) { btn.disabled = true; btn.textContent = '⏳ Searching…'; }
+    if (countEl) countEl.textContent = 'Searching the sheet…';
+    try {
+        const res = await fetch(`/api/crm-groups?user=${encodeURIComponent(loggedUser)}&email=${encodeURIComponent(loggedEmail)}`);
+        const data = await res.json();
+        if (!res.ok || data.error) throw new Error(data.error || 'Search failed');
+        CRM_ROWS = data.rows || [];
+        if (countEl) countEl.textContent = CRM_ROWS.length
+            ? `${CRM_ROWS.length} group${CRM_ROWS.length === 1 ? '' : 's'} waiting to be created.`
+            : 'Nothing waiting to be created right now. 🎉';
+        crmRender();
+    } catch (e) {
+        if (countEl) countEl.textContent = 'Search failed — please try again.';
+        ToastManager.show('CRM Group search failed: ' + e.message, 'error');
+    } finally {
+        if (btn) { btn.disabled = false; btn.textContent = '🔍 Search'; }
+    }
+}
+
+function _crmCell(v) {
+    const s = (v === undefined || v === null || v === '') ? '—' : String(v);
+    return `<td title="${escHtml(s)}">${escHtml(s)}</td>`;
+}
+
+function crmRender() {
+    const card = document.getElementById('crmCard');
+    const tbody = document.getElementById('crmTbody');
+    if (!card || !tbody) return;
+    card.style.display = '';
+    tbody.innerHTML = CRM_ROWS.map(r => {
+        const rid = escHtml(r.record_id || '');
+        return `<tr data-rid="${rid}">
+            ${_crmCell(r.id)}${_crmCell(r.group_name)}${_crmCell(r.region)}${_crmCell(r.agency_code)}
+            ${_crmCell(r.manager_id)}${_crmCell(r.owner_uid)}
+            ${_crmCell(r.gm1)}${_crmCell(r.gm2)}${_crmCell(r.gm3)}${_crmCell(r.gm4)}
+            ${_crmCell(r.acm_name)}${_crmCell(r.acm_email)}${_crmCell(r.bot_ready)}
+            <td class="rw-ck-col"><input type="checkbox" class="rw-ck crm-ck" onchange="crmRowToggle(this)"></td>
+        </tr>`;
+    }).join('') || `<tr><td colspan="14" class="rw-empty">🎉 Nothing pending here.</td></tr>`;
+    const badge = document.getElementById('crmBadge');
+    if (badge) badge.textContent = CRM_ROWS.length;
+    const expG = document.getElementById('crmExpGroup');
+    const expB = document.getElementById('crmExpBind');
+    if (expG) expG.disabled = CRM_ROWS.length === 0;
+    if (expB) expB.disabled = CRM_ROWS.length === 0;
+    crmRefreshHead();
+}
+
+function crmToggleAll(headCb) {
+    document.querySelectorAll('#crmTbody .crm-ck').forEach(cb => { cb.checked = headCb.checked; });
+    crmRefreshHead();
+}
+
+function crmRowToggle(cb) {
+    const tr = cb && cb.closest('tr');
+    if (tr) tr.classList.toggle('rw-checked', cb.checked);
+    crmRefreshHead();
+}
+
+function crmRefreshHead() {
+    const boxes = [...document.querySelectorAll('#crmTbody .crm-ck')];
+    boxes.forEach(b => { const tr = b.closest('tr'); if (tr) tr.classList.toggle('rw-checked', b.checked); });
+    const head = document.getElementById('crmAll');
+    const n = boxes.filter(b => b.checked).length;
+    if (head) {
+        head.checked = boxes.length > 0 && n === boxes.length;
+        head.indeterminate = n > 0 && n < boxes.length;
+    }
+    const btn = document.getElementById('crmApply');
+    if (btn) {
+        btn.disabled = n === 0;
+        btn.textContent = n ? `✓ Mark Created (${n})` : '✓ Mark Created';
+    }
+}
+
+async function crmMark() {
+    if (previewMode) { ToastManager.show('👁 Preview mode is view-only.', 'warning'); return; }
+    const boxes = [...document.querySelectorAll('#crmTbody .crm-ck')].filter(b => b.checked);
+    const ids = boxes.map(b => b.closest('tr').dataset.rid).filter(Boolean);
+    if (!ids.length) return;
+    const btn = document.getElementById('crmApply');
+    if (btn) { btn.disabled = true; btn.textContent = '⏳ Marking…'; }
+    try {
+        const res = await fetch('/api/crm-groups/mark', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ user: loggedUser, email: loggedEmail, record_ids: ids, result: 'Created', uat: (typeof loggedUat !== 'undefined' ? loggedUat : (localStorage.getItem('xenaUat') || '')) })
+        });
+        const data = await res.json();
+        if (!res.ok || data.error) throw new Error(data.error || 'Mark failed');
+        const failedIds = new Set((data.failures || []).flatMap(f => f.record_ids || []));
+        let removed = 0;
+        boxes.forEach(b => {
+            const tr = b.closest('tr');
+            if (tr && !failedIds.has(tr.dataset.rid)) { tr.remove(); removed++; }
+        });
+        CRM_ROWS = CRM_ROWS.filter(r => !ids.includes(r.record_id) || failedIds.has(r.record_id));
+        const badge = document.getElementById('crmBadge');
+        const left = document.querySelectorAll('#crmTbody tr[data-rid]').length;
+        if (badge) badge.textContent = left;
+        if (!left) {
+            const tbody = document.getElementById('crmTbody');
+            if (tbody) tbody.innerHTML = `<tr><td colspan="14" class="rw-empty">🎉 Nothing pending here.</td></tr>`;
+            const expG = document.getElementById('crmExpGroup');
+            const expB = document.getElementById('crmExpBind');
+            if (expG) expG.disabled = true;
+            if (expB) expB.disabled = true;
+        }
+        crmRefreshHead();
+        ToastManager.show(removed
+            ? `✅ ${removed} group${removed === 1 ? '' : 's'} marked as Created on the sheet — the tickets sync via the workflow.`
+            : 'Nothing was marked.', removed ? 'success' : 'warning');
+        if (failedIds.size) {
+            const errs = [...new Set((data.failures || []).map(f => f.error).filter(Boolean))].join(' | ');
+            ToastManager.show(`⚠️ ${failedIds.size} record(s) failed${errs ? ': ' + errs : ' — they stay listed, just mark them again.'}`, 'error', 6000);
+        }
+        const countEl = document.getElementById('crmCount');
+        if (countEl) {
+            countEl.textContent = left
+                ? `${left} group${left === 1 ? '' : 's'} waiting to be created.`
+                : 'Nothing waiting to be created right now. 🎉';
+        }
+    } catch (e) {
+        ToastManager.show('Mark created failed: ' + e.message, 'error');
+        crmRefreshHead();
+    }
+}
+
+// All-digit values go into the sheets as NUMBERS (the bind-ACM template's
+// example row stores ID as a number, and the create-group tool parses both).
+function _crmNum(v) {
+    const s = String(v === undefined || v === null ? '' : v).trim();
+    return /^-?\d+$/.test(s) ? Number(s) : s;
+}
+
+// Exact template text from Ahmed's batch_create_groups.xlsx -- do not
+// reword: the upload tool keys off the row-3 headers and these instructions.
+const CRM_GROUP_INSTRUCTION_1 = '填写说明：群名称、群主、用户1 必填，其余选填；群名称不超过 30 字符；每个文件最多 100 个群。';
+const CRM_GROUP_INSTRUCTION_2 = '群主、管理员1～管理员5 填运营邮箱或运营官方号 ID；用户1～用户5 填需加入群的用户账号 ID。请勿修改第 3 行表头，从第 4 行起逐行填写，每行一个群。';
+const CRM_GROUP_HEADERS = ['群名称', '群主', '管理员1', '管理员2', '管理员3', '管理员4', '管理员5', '用户1', '用户2', '用户3', '用户4', '用户5'];
+
+function crmExportGroup() {
+    if (!CRM_ROWS.length) { ToastManager.show('Nothing to export — run Search first.', 'warning'); return; }
+    const dataRows = CRM_ROWS.map(r => [
+        r.group_name || '',
+        _crmNum(r.owner_uid),
+        _crmNum(r.gm1), _crmNum(r.gm2), _crmNum(r.gm3), _crmNum(r.gm4), _crmNum(r.gm5),
+        _crmNum(r.user1), _crmNum(r.user2), _crmNum(r.user3), _crmNum(r.user4), _crmNum(r.user5)
+    ]);
+    // The template caps each file at 100 groups (row-1 instruction) — spill
+    // over into numbered part files when the queue is bigger.
+    const chunks = [];
+    for (let i = 0; i < dataRows.length; i += 100) chunks.push(dataRows.slice(i, i + 100));
+    chunks.forEach((chunk, idx) => {
+        const aoa = [
+            [CRM_GROUP_INSTRUCTION_1],
+            [CRM_GROUP_INSTRUCTION_2],
+            CRM_GROUP_HEADERS.slice(),
+            ...chunk
+        ];
+        const ws = XLSX.utils.aoa_to_sheet(aoa);
+        ws['!cols'] = [{ wch: 18 }];  // template column-A width
+        const wb = XLSX.utils.book_new();
+        XLSX.utils.book_append_sheet(wb, ws, 'Sheet1');
+        XLSX.writeFile(wb, chunks.length === 1 ? 'batch_create_groups.xlsx' : `batch_create_groups_${idx + 1}.xlsx`);
+    });
+    ToastManager.show(`⬇ create-group sheet${chunks.length > 1 ? 's' : ''} downloaded — ${CRM_ROWS.length} group${CRM_ROWS.length === 1 ? '' : 's'} across ${chunks.length} file${chunks.length > 1 ? 's' : ''}.`, 'success');
+}
+
+function crmExportBind() {
+    if (!CRM_ROWS.length) { ToastManager.show('Nothing to export — run Search first.', 'warning'); return; }
+    const aoa = [
+        ['ID', 'Manager Email'],
+        ...CRM_ROWS.map(r => [_crmNum(r.manager_id), r.acm_email || ''])
+    ];
+    const ws = XLSX.utils.aoa_to_sheet(aoa);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'Sheet1');
+    XLSX.writeFile(wb, 'bind_user_to_acm.xlsx');
+    ToastManager.show(`⬇ bind-ACM sheet downloaded — ${CRM_ROWS.length} user${CRM_ROWS.length === 1 ? '' : 's'}.`, 'success');
+}
+
 // ─── Phase 10.13: Preview Agent View ───
 // Ahmed: "invite new thing under access management option called preview
 // agent view give by a toggle switch named preview access ... then i choose
@@ -17032,12 +17286,14 @@ function configureSidebarAndCards() {
     const navTicketNew = document.getElementById('nav-ticket-new');
     const navTicketsPending = document.getElementById('nav-tickets-pending');
     const navRewards = document.getElementById('nav-rewards'); // Phase 31
+    const navCrmGroup = document.getElementById('nav-crm-group'); // v34.13.2
     if (navLiveTq) navLiveTq.style.display = (hasTicketsMaster || hasExactMod('tickets_live_queue')) ? '' : 'none';
     if (navTicketNew) navTicketNew.style.display = (hasTicketsMaster || hasExactMod('tickets_new')) ? '' : 'none';
     if (navTicketsPending) navTicketsPending.style.display = (hasTicketsMaster || hasExactMod('tickets_pending')) ? '' : 'none';
     if (navRewards) navRewards.style.display = (hasTicketsMaster || hasExactMod('tickets_rewards')) ? '' : 'none';
+    if (navCrmGroup) navCrmGroup.style.display = (hasTicketsMaster || hasExactMod('tickets_rewards')) ? '' : 'none';
     const grpTickets = document.getElementById('navGrpTickets');
-    if (grpTickets) grpTickets.style.display = [navLiveTq, navTicketNew, navTicketsPending, navRewards, navAudit].some(el => el && el.style.display !== 'none') ? '' : 'none';
+    if (grpTickets) grpTickets.style.display = [navLiveTq, navTicketNew, navTicketsPending, navRewards, navCrmGroup, navAudit].some(el => el && el.style.display !== 'none') ? '' : 'none';
 
     // Phase 10.13: the Admin group's items are gated individually so a holder
     // of ONLY 'preview_access' sees just "Preview Agent View" -- never Manage
@@ -17429,6 +17685,15 @@ const TICKET_INTERNAL_FIELDS = new Set([
     // via this fallback filter -- hide it (BD Nickname1 stays, he only named 2).
     "BD Nickname2"
 ]);
+
+// v34.13.2 (Ahmed): per-type hide list for the Dynamic Request Section
+// fallback. "CRM Create Group" tickets must NOT show BD Duplicated Check or
+// Parent items 2 ("i don't want the BD Duplicated Check or Parent items 2 to
+// be appare"). Scoped to that one Request Type so every other type keeps
+// rendering them exactly as before.
+const TICKET_TYPE_HIDDEN_FIELDS = {
+    'CRM Create Group': ['BD Duplicated Check', 'Parent items 2'],
+};
 
 function feishuValueToString(value) {
     if (value === null || value === undefined) return '';
@@ -17959,10 +18224,14 @@ function twRenderSection2(ticket, reqTypeOverride) {
         dynamicKeys = explicitList.filter(k => (!LT_BASIC_KEYS.has(k) || k === 'User ID') && k !== 'Reject Reason');
         if (!dynamicKeys.includes('User ID')) dynamicKeys.unshift('User ID');
     } else {
+        // v34.13.2: per-type hide list (CRM Create Group -> BD Duplicated
+        // Check / Parent items 2), applied only on this fallback path.
+        const typeHidden = new Set(TICKET_TYPE_HIDDEN_FIELDS[reqType] || []);
         dynamicKeys = Object.keys(ticket.fields).filter(key => {
             const val = ticket.fields[key];
             if (val === undefined || val === null || val === '') return false;
             if (key === 'Reject Reason') return false; // Phase 10.46: own card
+            if (typeHidden.has(key)) return false; // v34.13.2
             if (LT_PROCESSING_KEYS.has(key)) return false;
             if (LT_BASIC_KEYS.has(key)) return false;
             if (TICKET_INTERNAL_FIELDS.has(key)) return false;
@@ -31054,7 +31323,7 @@ document.addEventListener('keydown', function(e){
     if(drawer&&drawer.classList.contains('open')) drawer.classList.remove('open');
 });
 
-window.SAM19_BUILD='v34.13.1 kb-owner-miaoda 2026-12-18';
+window.SAM19_BUILD='v34.13.2 crm-group-tab 2026-12-18';
 (function(){
 if(window.__sam19)return;window.__sam19=true;
 

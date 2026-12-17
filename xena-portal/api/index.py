@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.13.1 kb-owner-miaoda 2026-12-18"
+XENA_BUILD = "v34.13.2 crm-group-tab 2026-12-18"
 PROMPT_VERSION = "v34.12.1"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -12235,6 +12235,220 @@ def rewards_mark():
                                      "error": "Your login token expired — please log out and log back in, then mark again."}]
 
     audit.log(user, "REWARDS_MARK", f"marked {marked}/{len(clean_ids)} rewarded via {used}",
+              ip=request.headers.get("X-Forwarded-For", request.remote_addr or ""),
+              severity="Info")
+    return jsonify({"success": not failures, "marked": marked, "used": used,
+                    "requested": len(clean_ids), "failures": failures})
+
+
+# ═══════════════ v34.13.2 (Ahmed): CRM Group tab — reads the "Group Payload"
+# table (one flat, formula-precomputed row per group to create) and writes
+# back ONLY the editable "Group result" select; the base workflow
+# wkfoBFyuGeEEv7yN then syncs each Grand Table ticket's Group status.
+# Mirrors the Rewards contract end to end: same permission gate, zero-cost
+# open (the frontend Search button fires the only fetch), UAT-first writes
+# with tenant fallback, chunk-100 batch_update. ═══════════════════════════
+GROUP_PAYLOAD_TABLE_ID = "tblNGr7JsPRHGzVD"  # "Group Payload" — South Asia Audition Team base
+
+# Payload columns the tab renders / exports (all pre-computed, so the plain
+# list endpoint alone returns a fully flattened dataset — no joins needed).
+_CRM_GROUP_ROW_FIELDS = (
+    ("id",             ("ID",)),
+    ("group_name",     ("Group Name",)),
+    ("region",         ("Region",)),
+    ("agency_code",    ("Agency Code",)),
+    ("agency_name",    ("Agency Name",)),
+    ("owner_uid",      ("Owner UID",)),
+    ("gm1",            ("GM1",)),
+    ("gm2",            ("GM2",)),
+    ("gm3",            ("GM3",)),
+    ("gm4",            ("GM4",)),
+    ("gm5",            ("GM5",)),
+    ("user1",          ("User1",)),
+    ("user2",          ("User2",)),
+    ("user3",          ("User3",)),
+    ("user4",          ("User4",)),
+    ("user5",          ("User5",)),
+    ("manager_id",     ("Manager ID",)),
+    ("acm_name",       ("ACM Name",)),
+    ("acm_uid",        ("ACM UID",)),
+    ("acm_email",      ("ACM Email",)),
+    ("bot_ready",      ("Bot Ready",)),
+    ("include_senior", ("Include Senior",)),
+    ("include_junior", ("Include Junior",)),
+    ("review_status",  ("Review status",)),
+    ("applier",        ("Applier",)),
+    ("group_status",   ("Group status",)),
+    ("group_result",   ("Group result",)),
+)
+
+
+def _crm_groups_permitted(perms):
+    # Same contract as _rewards_permitted: master 'tickets' module or the
+    # 'tickets_rewards' sub-key; super admins always. The tab lives next to
+    # Rewards under Ticket Queue and serves the same operator audience.
+    return _rewards_permitted(perms)
+
+
+def _crm_group_row(item):
+    fields = item.get("fields", {})
+    row = {"record_id": item.get("record_id")}
+    for out_key, names in _CRM_GROUP_ROW_FIELDS:
+        row[out_key] = extract_field_text(get_field_local(fields, *names))
+    return row
+
+
+@app.route('/api/crm-groups', methods=['GET'])
+@rate_limit(*RATE_LIMIT_RECORDS)
+def crm_groups_list():
+    user  = sanitize_text(request.args.get('user', ''))
+    email = sanitize_text(request.args.get('email', ''))
+    perms = get_user_permissions(email, user)
+    if not _crm_groups_permitted(perms):
+        return jsonify({"error": "Access denied"}), 403
+    if MOCK_MODE:
+        return jsonify({"success": True, "rows": [], "count": 0,
+                        "status_counts": {}, "fetch_complete": True, "stop_reason": ""})
+
+    tat = get_tenant_access_token()
+    url = f"https://open.feishu.cn/open-apis/bitable/v1/apps/{BASE_ID}/tables/{GROUP_PAYLOAD_TABLE_ID}/records"
+    headers = {"Authorization": f"Bearer {tat}"}
+    deadline = time.time() + 45  # same headroom discipline as /api/rewards
+
+    items, stop_reason = [], ""
+    page_token = None
+    for _ in range(10):  # 10 * 500 = 5,000 hard ceiling; real counts are tiny
+        if time.time() >= deadline:
+            stop_reason = "time_budget_exceeded"
+            break
+        params = {"page_size": 500}
+        if page_token:
+            params["page_token"] = page_token
+        try:
+            resp = feishu_session.get(url, headers=headers, params=params,
+                                      timeout=max(3, min(15, deadline - time.time())))
+            data = resp.json()
+        except Exception as e:
+            stop_reason = str(e)
+            break
+        if data.get("code") != 0:
+            stop_reason = f"{data.get('code')}: {data.get('msg')}"
+            break
+        block = data.get("data", {})
+        items.extend(block.get("items", []))
+        page_token = block.get("page_token")
+        if not page_token or not block.get("has_more", False):
+            break
+    else:
+        stop_reason = "page_ceiling_reached"
+
+    rows = [_crm_group_row(it) for it in items]
+    status_counts = {}
+    for r in rows:
+        key = r["group_status"] or "(blank)"
+        status_counts[key] = status_counts.get(key, 0) + 1
+    # The actionable queue is exactly Group status = "Not created" (Ahmed);
+    # status_counts rides along so the tab can note what's parked elsewhere.
+    pending = [r for r in rows if r["group_status"] == "Not created"]
+    audit.log(user, "CRM_GROUPS_VIEW", f"{len(pending)} not-created group rows",
+              ip=request.headers.get("X-Forwarded-For", request.remote_addr or ""),
+              severity="Info")
+    return jsonify({
+        "success": not stop_reason,
+        "rows": pending,
+        "count": len(pending),
+        "status_counts": status_counts,
+        "fetch_complete": not stop_reason,
+        "stop_reason": stop_reason,
+    })
+
+
+@app.route('/api/crm-groups/mark', methods=['POST'])
+@rate_limit(*RATE_LIMIT_RECORDS)
+def crm_groups_mark():
+    """Bulk 'Group result' writer — the ONLY writable field on the Group
+    Payload table (everything else is formula, read-only). One call per
+    click: the checked record_ids get Group result=<result> via
+    /records/batch_update in chunks of 100, and the base workflow
+    wkfoBFyuGeEEv7yN syncs each Grand Table ticket. UAT-first like
+    rewards_mark (the base runs advanced permissions, so the app token can
+    be refused a write even when reads work)."""
+    body = request.get_json(silent=True) or {}
+    user  = sanitize_text(body.get('user')  or request.form.get('user', ''))
+    email = sanitize_text(body.get('email') or request.form.get('email', ''))
+    record_ids = body.get('record_ids')
+    if record_ids is None:
+        record_ids = request.form.getlist('record_ids')
+    if not isinstance(record_ids, list):
+        record_ids = []
+    result = sanitize_text(body.get('result') or 'Created')
+    if result not in ("Created", "Failed"):  # the select's only two options
+        result = "Created"
+
+    perms = get_user_permissions(email, user)
+    if not _crm_groups_permitted(perms):
+        return jsonify({"error": "Access denied"}), 403
+
+    clean_ids, seen_ids = [], set()
+    for rid in record_ids:
+        rid = sanitize_text(str(rid))
+        if rid and rid.startswith("rec") and rid not in seen_ids:
+            seen_ids.add(rid)
+            clean_ids.append(rid)
+        if len(clean_ids) >= 200:  # one click never writes more than 200 rows
+            break
+    if not clean_ids:
+        return jsonify({"success": False, "error": "No records selected"}), 400
+    if MOCK_MODE:
+        return jsonify({"success": True, "marked": len(clean_ids),
+                        "requested": len(clean_ids), "failures": []})
+
+    uat = sanitize_text(body.get('uat') or request.form.get('uat', ''))
+    url = f"https://open.feishu.cn/open-apis/bitable/v1/apps/{BASE_ID}/tables/{GROUP_PAYLOAD_TABLE_ID}/records/batch_update"
+    TOKEN_AUTH_ERROR_CODES = (99991663, 99991668, 99991677)
+
+    def _mark_pass(bearer):
+        """One full pass over the chunks with one network retry per chunk —
+        same shape as rewards_mark's, only the table and field differ."""
+        headers = {"Authorization": f"Bearer {bearer}", "Content-Type": "application/json"}
+        marked, failures, dead = 0, [], False
+        for i in range(0, len(clean_ids), 100):
+            chunk = clean_ids[i:i + 100]
+            payload = {"records": [{"record_id": rid, "fields": {"Group result": result}} for rid in chunk]}
+            for attempt in (1, 2):
+                try:
+                    resp = feishu_session.post(url, headers=headers, json=payload, timeout=20)  # batch_update is POST-only
+                    res = resp.json()
+                except Exception as e:
+                    if attempt == 1:
+                        continue  # one retry on transport errors
+                    failures.append({"chunk": i // 100, "record_ids": chunk, "error": str(e)})
+                    break
+                if res.get("code") == 0:
+                    marked += len(chunk)
+                    break
+                if res.get("code") in TOKEN_AUTH_ERROR_CODES:
+                    dead = True  # whole pass is unusable
+                    break
+                failures.append({"chunk": i // 100, "record_ids": chunk,
+                                 "error": f"{res.get('code')}: {res.get('msg')}"})
+                break
+        return marked, failures, dead
+
+    marked, failures, used = 0, [], "none"
+    if uat:
+        m, f, dead = _mark_pass(uat)
+        if not dead:
+            marked, failures, used = m, f, "user"
+    if used == "none":
+        m, f, dead = _mark_pass(get_tenant_access_token())
+        if not dead:
+            marked, failures, used = m, f, "tenant"
+        elif uat:
+            failures = failures or [{"chunk": 0, "record_ids": clean_ids[:100],
+                                     "error": "Your login token expired — please log out and log back in, then mark again."}]
+
+    audit.log(user, "CRM_GROUPS_MARK", f"marked {marked}/{len(clean_ids)} '{result}' via {used}",
               ip=request.headers.get("X-Forwarded-For", request.remote_addr or ""),
               severity="Info")
     return jsonify({"success": not failures, "marked": marked, "used": used,
