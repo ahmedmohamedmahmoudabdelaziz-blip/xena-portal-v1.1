@@ -4166,6 +4166,7 @@ html{background:var(--bg);min-height:100%}
                     <div class="nav-item" id="nav-admin-requests" onclick="openInTab('admin-requests')"><span>Access Requests <span id="pendingRequestsBadge" style="display:none;background:var(--accent-rose);color:var(--text);border-radius:10px;padding:1px 7px;font-size:.7rem;margin-left:4px"></span><span id="sheetPermAlertBadge" style="display:none;background:var(--accent-amber);color:#000;border-radius:10px;padding:1px 7px;font-size:.7rem;margin-left:4px"></span></span></div>
                     <div class="nav-item" id="nav-admin-audit"  onclick="openInTab('admin-audit')"><span data-i18n="auditLog">Audit Log</span></div>
                     <div class="nav-item" id="nav-admin-preview" onclick="openInTab('admin-preview')"><span>👁 Preview Agent View</span></div>
+                    <div class="nav-item" id="nav-admin-lessons" onclick="openInTab('admin-lessons')"><span>🧠 AI Lessons</span></div>
                 </div>
             </div>
         </nav>
@@ -6893,6 +6894,27 @@ html{background:var(--bg);min-height:100%}
                 <div id="xa4Drawer"></div>
             </div>
 
+            <!-- v34.13.0 (Ahmed): AI Lessons -- owner-only review queue.
+                 Every thumbs-down on a Samurai AI answer lands here as a
+                 pending lesson; approving one (optionally after editing the
+                 rule) injects it into future AI prompts (newest 3 approved
+                 rules). The backend routes /api/chat/lessons* have existed
+                 since v34.8.0 -- this page is their UI. -->
+            <div id="pg-admin-lessons" style="display:none">
+                <div class="card" style="margin-bottom:20px">
+                    <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;flex-wrap:wrap;gap:10px">
+                        <h3 style="color:var(--accent-cyan);margin-bottom:0">🧠 AI Lessons — Review Queue <span id="alPendingCount" style="color:var(--accent-amber);font-size:.85rem"></span></h3>
+                        <button class="btn-sm btn-outline" onclick="adminLessonsLoad()">🔄 Refresh</button>
+                    </div>
+                    <p style="color:var(--text-muted);font-size:.85rem;margin-bottom:16px">When someone hits 👎 on a Samurai AI answer, it lands here. <b>Approve</b> turns it into a rule the AI follows from the next message (the newest 3 approved rules are injected into every prompt); <b>Reject</b> drops it. Edit the rule text before approving to say exactly what the AI should learn.</p>
+                    <div id="alPendingList"><div class="empty-state" style="padding:40px 0"><p>Loading…</p></div></div>
+                </div>
+                <div class="card">
+                    <h3 style="color:var(--accent-green);margin-bottom:12px">✅ Approved Lessons</h3>
+                    <div id="alApprovedList"><div class="empty-state" style="padding:24px 0"><p>Loading…</p></div></div>
+                </div>
+            </div>
+
             <!-- Phase 10.13 (Ahmed): Preview Agent View -- the Lark Base
                  "Previewing as" idea. Pick a member, the portal re-renders with
                  exactly their access (view-only), a banner offers Exit. Gated
@@ -7215,6 +7237,7 @@ const zhPageTitlesMap = {
     'tickets-pending': '待调查请求',
     'rewards': '奖励',
     'admin-preview': '预览成员视图',
+    'admin-lessons': 'AI 经验审核',
     'audition-status': '状态管理',
     'audition-schedule': '审核排班',
     'bind-queue': '绑定实时队列',
@@ -7224,7 +7247,7 @@ const zhPageTitlesMap = {
 
 let openTabs = ['welcome'];
 let activeTabId = 'welcome';
-const ALL_PAGES=['pg-welcome','pg-my-work','pg-compare','pg-exchange','pg-agency-target-table','pg-agency','pg-allocator','pg-admin-agents','pg-admin-requests','pg-admin-audit','pg-analytics','pg-points-records','pg-points-table','pg-query','pg-agency-list','pg-new-request','pg-audit','pg-my-requests','pg-live-tickets','pg-ticket-workspace','pg-tickets-pending','pg-admin-preview','pg-audition-status','pg-audition-schedule','pg-audition-attendance','pg-audition-exec','pg-rewards','pg-bind-queue','pg-bind-query','pg-bind-workspace','pg-chat'];
+const ALL_PAGES=['pg-welcome','pg-my-work','pg-compare','pg-exchange','pg-agency-target-table','pg-agency','pg-allocator','pg-admin-agents','pg-admin-requests','pg-admin-audit','pg-analytics','pg-points-records','pg-points-table','pg-query','pg-agency-list','pg-new-request','pg-audit','pg-my-requests','pg-live-tickets','pg-ticket-workspace','pg-tickets-pending','pg-admin-preview','pg-audition-status','pg-audition-schedule','pg-audition-attendance','pg-audition-exec','pg-rewards','pg-bind-queue','pg-bind-query','pg-bind-workspace','pg-admin-lessons','pg-chat'];
 
 function openInTab(page) {
     if (!openTabs.includes(page)) {
@@ -7582,6 +7605,10 @@ function executePageLogic(page) {
         document.getElementById('pg-admin-audit').style.display='block';
         _expandNavGroup('navBodyAdmin','navArrAdmin');
         loadAuditLog();
+    } else if(page==='admin-lessons'){
+        document.getElementById('pg-admin-lessons').style.display='block';
+        _expandNavGroup('navBodyAdmin','navArrAdmin');
+        adminLessonsLoad();
     } else if(page==='compare'){
         document.getElementById('pg-compare').style.display='block';
         _expandNavGroup('navBodyAnalytics','navArrAnalytics');
@@ -14056,6 +14083,101 @@ async function auditExport(fmt){
     } catch (e) { ToastManager.show(e.message, 'error', 6000); }
 }
 
+// ===================== v34.13.0: AI Lessons review queue (owner-only) =====================
+// UI for the v34.8.0 backend: GET /api/chat/lessons returns
+// {pending:[], approved:[]} (recs carry id, t in SECONDS, email, persona,
+// reason, question, answer; approved recs add rule/approved_by/approved_t).
+async function adminLessonsLoad() {
+    const pendEl = document.getElementById('alPendingList');
+    const apprEl = document.getElementById('alApprovedList');
+    if (pendEl) pendEl.innerHTML = '<div class="empty-state" style="padding:24px 0"><p>Loading…</p></div>';
+    try {
+        const res = await fetch('/api/chat/lessons', {headers:{'X-User-Name':loggedUser,'X-User-Email':loggedEmail}});
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+        adminLessonsRender(data || {});
+    } catch (e) {
+        if (pendEl) pendEl.innerHTML = '<div class="empty-state" style="padding:24px 0"><p>⚠️ ' + escHtml(String(e.message || e)) + '</p></div>';
+        if (apprEl) apprEl.innerHTML = '';
+    }
+}
+
+function _alWhen(sec) {
+    const n = Number(sec) || 0;
+    if (!n) return '';
+    return escHtml(new Date(n * 1000).toLocaleString());
+}
+
+function adminLessonsRender(data) {
+    const pend = Array.isArray(data.pending) ? data.pending : [];
+    const appr = Array.isArray(data.approved) ? data.approved : [];
+    const cntEl = document.getElementById('alPendingCount');
+    if (cntEl) cntEl.textContent = pend.length ? ('— ' + pend.length + ' waiting') : '';
+    const pendEl = document.getElementById('alPendingList');
+    if (pendEl) {
+        if (!pend.length) {
+            pendEl.innerHTML = '<div class="empty-state" style="padding:24px 0"><p>✅ Queue clear — every down-vote has been reviewed.</p></div>';
+        } else {
+            pendEl.innerHTML = pend.map(function(l){
+                const lid = escHtml(String(l.id || ''));
+                const reason = l.reason ? escHtml(String(l.reason)) : '—';
+                const persona = l.persona ? escHtml(String(l.persona)) : '';
+                const email = l.email ? escHtml(String(l.email)) : '—';
+                const q = escHtml(String(l.question || ''));
+                const a = escHtml(String(l.answer || l.excerpt || ''));
+                return '<div class="card" style="margin-bottom:14px;border:1px solid rgba(var(--ink-rgb),0.08)">'
+                    + '<div style="display:flex;justify-content:space-between;flex-wrap:wrap;gap:6px;font-size:.78rem;color:var(--text-muted);margin-bottom:8px">'
+                    + '<span>👤 ' + email + (persona ? ' · ' + persona : '') + '</span><span>🏷 ' + reason + '</span><span>' + _alWhen(l.t) + '</span></div>'
+                    + (q ? '<div style="font-size:.85rem;margin-bottom:6px"><b>Q:</b> ' + q + '</div>' : '')
+                    + (a ? '<div style="font-size:.85rem;color:var(--text-muted);margin-bottom:10px;white-space:pre-wrap"><b>A:</b> ' + a + '</div>' : '')
+                    + '<div class="control-group" style="margin-bottom:10px"><label>Rule the AI should learn (edit before approving)</label>'
+                    + '<textarea id="alRule-' + lid + '" rows="2" style="width:100%" placeholder="e.g. Never guess agency balances — always quote the live number and its date."></textarea></div>'
+                    + '<div style="display:flex;gap:8px;flex-wrap:wrap">'
+                    + '<button class="btn-sm btn-primary" onclick="adminLessonApprove(\'' + lid + '\')">✅ Approve</button>'
+                    + '<button class="btn-sm btn-outline" onclick="adminLessonReject(\'' + lid + '\')">🗑 Reject</button>'
+                    + '</div></div>';
+            }).join('');
+        }
+    }
+    const apprEl = document.getElementById('alApprovedList');
+    if (apprEl) {
+        if (!appr.length) {
+            apprEl.innerHTML = '<div class="empty-state" style="padding:24px 0"><p>No approved lessons yet.</p></div>';
+        } else {
+            apprEl.innerHTML = appr.map(function(l){
+                const rule = escHtml(String(l.rule || ''));
+                const q = escHtml(String(l.question || ''));
+                const by = l.approved_by ? escHtml(String(l.approved_by)) : '';
+                return '<div style="padding:10px 0;border-bottom:1px solid rgba(var(--ink-rgb),0.06)">'
+                    + '<div style="font-size:.88rem;margin-bottom:4px">📌 ' + rule + '</div>'
+                    + (q ? '<div style="font-size:.78rem;color:var(--text-muted)">from: ' + q + '</div>' : '')
+                    + '<div style="font-size:.72rem;color:var(--text-muted)">' + by + (_alWhen(l.approved_t) ? ' · ' + _alWhen(l.approved_t) : '') + '</div></div>';
+            }).join('');
+        }
+    }
+}
+
+async function adminLessonApprove(lid) {
+    const ta = document.getElementById('alRule-' + lid);
+    const rule = ta ? ta.value.trim() : '';
+    try {
+        const res = await fetch('/api/chat/lessons/approve', {method:'POST', headers:{'Content-Type':'application/json','X-User-Name':loggedUser,'X-User-Email':loggedEmail}, body:JSON.stringify({id:lid, rule:rule})});
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+        adminLessonsLoad();
+    } catch (e) { alert('Approve failed: ' + (e.message || e)); }
+}
+
+async function adminLessonReject(lid) {
+    if (!confirm('Reject this lesson? It drops out of the queue and never reaches the AI.')) return;
+    try {
+        const res = await fetch('/api/chat/lessons/reject', {method:'POST', headers:{'Content-Type':'application/json','X-User-Name':loggedUser,'X-User-Email':loggedEmail}, body:JSON.stringify({id:lid})});
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
+        adminLessonsLoad();
+    } catch (e) { alert('Reject failed: ' + (e.message || e)); }
+}
+
 async function loadAuditLog() {
     const el=document.getElementById('auditLogList');
     const countEl = document.getElementById('auditLogCount');
@@ -16928,8 +17050,12 @@ function configureSidebarAndCards() {
     if (navAdminRequests) navAdminRequests.style.display = isAdmin ? '' : 'none';
     if (navAdminAudit) navAdminAudit.style.display = isAdmin ? '' : 'none';
     if (navAdminPreview) navAdminPreview.style.display = (isAdmin || hasExactMod('preview_access')) ? '' : 'none';
+    // v34.13.0 (Ahmed): AI Lessons review queue is OWNER-only -- approving a
+    // lesson rewrites what the AI tells every agent, so no delegated module.
+    const navAdminLessons = document.getElementById('nav-admin-lessons');
+    if (navAdminLessons) navAdminLessons.style.display = (typeof isOwner !== 'undefined' && isOwner) ? '' : 'none';
     const grpAdmin = document.getElementById('navGrpAdmin');
-    if (grpAdmin) grpAdmin.style.display = [navAdminAgents, navAdminRequests, navAdminAudit, navAdminPreview].some(el => el && el.style.display !== 'none') ? '' : 'none';
+    if (grpAdmin) grpAdmin.style.display = [navAdminAgents, navAdminRequests, navAdminAudit, navAdminPreview, navAdminLessons].some(el => el && el.style.display !== 'none') ? '' : 'none';
 
     // Phase 11: Audition group — Agent Presence System. Holders of the
     // 'audition_status' module (and admins) see the Audition Status
@@ -30928,7 +31054,7 @@ document.addEventListener('keydown', function(e){
     if(drawer&&drawer.classList.contains('open')) drawer.classList.remove('open');
 });
 
-window.SAM19_BUILD='v34.12.3 chat-fashion-aurora-silk 2026-12-15';
+window.SAM19_BUILD='v34.13.0 ai-lessons-ui 2026-12-17';
 (function(){
 if(window.__sam19)return;window.__sam19=true;
 
