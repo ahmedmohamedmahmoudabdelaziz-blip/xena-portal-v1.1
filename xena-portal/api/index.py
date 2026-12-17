@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.13.4 crm-group-admins 2026-12-18"
+XENA_BUILD = "v34.14.0 nht-reply-bot-restore 2026-12-18"
 PROMPT_VERSION = "v34.12.1"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -22402,6 +22402,50 @@ _BOOT_SYNC_WANTED = bool(RUNNING_ON_RENDER or os.environ.get("XENA_BOOT_SYNC", "
 _boot_start_lock = threading.Lock()
 
 
+
+# v34.14.0 (2026-12-18): NHT reply bot (Samurai app) restored -- the Dec 10-13
+# golden flow Ahmed asked back ("no i want it by samurai bot ... back into old
+# way we test it before in 10 dec"). api/nht_reply_bot.py runs a lark-oapi
+# WebSocket listener (no public callback URL needed) + 60s poller: "Send to
+# Chinese"=Send & no card message ID -> interactive card with working
+# Confirm/Reject buttons -> writes Chinese Outcome / notes / reply attachment /
+# DONE reactions back to the SAME NHT base table. Env-gated: without
+# NHT_FEISHU_APP_ID/SECRET it stays off (start_bot no-ops). mem_guard wired to
+# the cgroup reader so the bot yields under memory pressure.
+_nht_bot_started = False
+
+
+def _ensure_nht_bot_started():
+    global _nht_bot_started
+    if _nht_bot_started:
+        return
+    _nht_bot_started = True
+    try:
+        from api.nht_reply_bot import start_bot as _nht_start
+    except Exception:
+        try:
+            from nht_reply_bot import start_bot as _nht_start
+        except Exception as _e:
+            logger.warning("nht_bot_import_failed", error=str(_e)[:150])
+            return
+
+    def _nht_mem_ok():
+        try:
+            _st = _memory_stats()
+            _used = _st.get("cgroup_used_mb")
+            _lim = _st.get("cgroup_limit_mb")
+            if isinstance(_used, (int, float)) and isinstance(_lim, (int, float)) and _lim:
+                return _used < 0.9 * _lim
+        except Exception:
+            pass
+        return True
+
+    try:
+        _nht_start(mem_guard=_nht_mem_ok)
+        logger.info("nht_bot_started", pid=os.getpid())
+    except Exception as _e:
+        logger.warning("nht_bot_start_failed", error=str(_e)[:150])
+
 def _start_boot_machinery(reason):
     """v34.11.12 -- ROOT CAUSE of the 60s warm-gate expiry, the "zero rows"
     health reads and the 512MB OOM kills (proven by the 2026-12-06 00:07 boot
@@ -22461,6 +22505,10 @@ def _start_boot_machinery(reason):
             pass
         try:
             ensure_points_sync_started()
+        except Exception:
+            pass
+        try:
+            _ensure_nht_bot_started()
         except Exception:
             pass
 
