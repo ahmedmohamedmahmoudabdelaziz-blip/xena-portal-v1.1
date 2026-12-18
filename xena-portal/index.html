@@ -4110,7 +4110,7 @@ html{background:var(--bg);min-height:100%}
                          completed Agency/BD Creation requests, gated by the
                          tickets_rewards sub-key (master tickets / admin see it). -->
                     <div class="nav-item" id="nav-rewards" onclick="openInTab('rewards')"><span>🎁 Rewards</span></div>
-                    <!-- v34.13.2 (Ahmed): CRM Group — Group Payload rows with
+                    <!-- v34.14.8 (Ahmed): CRM Group — Grand Table tickets with
                          Group status = Not created, exact-format exports
                          (create-group / bind-ACM) and select-and-mark-Created.
                          Same gate as Rewards (master tickets / tickets_rewards). -->
@@ -6509,22 +6509,23 @@ html{background:var(--bg);min-height:100%}
                 <div id="rwNote" class="rw-note" style="display:none"></div>
             </div>
 
-            <!-- v34.13.2 (Ahmed): CRM Group — the Group Payload queue.
+            <!-- v34.14.8 (Ahmed): CRM Group — the Grand Table queue.
                  Approved CRM Create Group requests whose Group status is
-                 "Not created", read from the Group Payload sheet (all columns
-                 pre-computed there). The two export buttons download the
-                 upload sheets in their EXACT template format (create-group:
-                 instruction rows + row-3 headers, max 100 groups per file;
-                 bind-ACM: ID / Manager Email). Ticking rows + "Mark Created"
-                 writes Group result = Created on the payload rows; the sheet
-                 workflow then syncs each ticket's Group status. Zero-cost
-                 open: Search fires the only fetch. -->
+                 "Not created", read DIRECTLY from the Grand Table (the
+                 source itself; the backend computes every row portal-side,
+                 no staging table involved). The two export buttons download
+                 the upload sheets in their EXACT template format
+                 (create-group: instruction rows + row-3 headers, max 100
+                 groups per file; bind-ACM: ID / Manager Email). Ticking
+                 rows + "Mark Created" writes Group status = Created on the
+                 tickets themselves. Zero-cost open: Search fires the only
+                 fetch. -->
             <div id="pg-crm-group" style="display:none">
                 <div class="card" style="margin:0 0 18px">
                     <div style="display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap">
                         <div>
                             <h3 class="ltq-title">👥 CRM Group</h3>
-                            <p class="ltq-subtitle">Approved <b>CRM Create Group</b> requests whose <b>Group status = Not created</b>. Export the two upload sheets, create the groups / bind the ACMs, then tick the rows and <b>Mark Created</b> — it writes <b>Group result = Created</b> and the sheet workflow syncs each ticket.</p>
+                            <p class="ltq-subtitle">Approved <b>CRM Create Group</b> requests whose <b>Group status = Not created</b>. Export the two upload sheets, create the groups / bind the ACMs, then tick the rows and <b>Mark Created</b> — it writes <b>Group status = Created</b> on the ticket in the Grand Table itself.</p>
                         </div>
                         <button class="btn btn-primary" id="crmSearchBtn" onclick="crmSearch()">🔍 Search</button>
                     </div>
@@ -16043,19 +16044,20 @@ async function rwMark(key) {
 // it to be same formate exctly samer head name and so on ... fill with the
 // requests that their Group status is Not created and i can selected
 // request that their stauts is not created and mark them as Created
-// (Simliar to how rewards)". Data source = the Group Payload table (every
-// column pre-computed by formula, so one read is a fully flattened
-// dataset). Marking writes Group result=Created via /api/crm-groups/mark AND
-// the linked Grand Table ticket's Group status (the backend walks the
-// Request link itself — no base workflow syncs it). Exports are built with
-// ExcelJS and mirror Ahmed's two templates exactly on headers/instructions.
+// (Simliar to how rewards)". Data source = the Grand Table DIRECTLY
+// (v34.14.8, Ahmed: "it better to take it directly from the source") — the
+// backend filters the tickets server-side and computes every column
+// portal-side; the Group Payload staging table is no longer used. Marking
+// writes Group status=Created on the tickets themselves via
+// /api/crm-groups/mark. Exports are built with ExcelJS and mirror Ahmed's
+// two templates exactly on headers/instructions.
 let CRM_ROWS = [];
 
 async function crmSearch() {
     const btn = document.getElementById('crmSearchBtn');
     const countEl = document.getElementById('crmCount');
     if (btn) { btn.disabled = true; btn.textContent = '⏳ Searching…'; }
-    if (countEl) countEl.textContent = 'Searching the sheet…';
+    if (countEl) countEl.textContent = 'Searching the Grand Table…';
     try {
         const res = await fetch(`/api/crm-groups?user=${encodeURIComponent(loggedUser)}&email=${encodeURIComponent(loggedEmail)}`);
         const data = await res.json();
@@ -16173,7 +16175,7 @@ async function crmMark() {
         }
         crmRefreshHead();
         ToastManager.show(removed
-            ? `✅ ${removed} group${removed === 1 ? '' : 's'} marked as Created on the sheet and its Grand Table ticket${removed === 1 ? '' : 's'}.`
+            ? `✅ ${removed} group${removed === 1 ? '' : 's'} marked as Created in the Grand Table.`
             : 'Nothing was marked.', removed ? 'success' : 'warning');
         if (failedIds.size) {
             const errs = [...new Set((data.failures || []).map(f => f.error).filter(Boolean))].join(' | ');
@@ -31369,7 +31371,7 @@ document.addEventListener('keydown', function(e){
     if(drawer&&drawer.classList.contains('open')) drawer.classList.remove('open');
 });
 
-window.SAM19_BUILD='v34.14.6 crm-group-grandtable-mark 2026-12-18';
+window.SAM19_BUILD='v34.14.8 crm-group-grandtable-queue 2026-12-19';
 (function(){
 if(window.__sam19)return;window.__sam19=true;
 
