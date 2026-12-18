@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.14.6 crm-group-grandtable-mark 2026-12-18"
+XENA_BUILD = "v34.14.7 nht-bot-memguard-rss 2026-12-18"
 PROMPT_VERSION = "v34.12.1"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -22596,10 +22596,20 @@ def _ensure_nht_bot_started():
     def _nht_mem_ok():
         try:
             _st = _memory_stats()
-            _used = _st.get("cgroup_used_mb")
             _lim = _st.get("cgroup_limit_mb")
-            if isinstance(_used, (int, float)) and isinstance(_lim, (int, float)) and _lim:
-                return _used < 0.9 * _lim
+            # v34.14.7: judge by ANONYMOUS RSS, not cgroup memory.current.
+            # The cgroup figure includes reclaimable page cache and pins at
+            # ~100% on Render's 512MB instance (2026-12-18 live: 511.9/512MB
+            # while rss_anon was ~332MB), which permanently paused the bot's
+            # 60s poller and its image-attachment handling. rss_anon is the
+            # honest numerator; cgroup stays as fallback when /proc is gone.
+            if isinstance(_lim, (int, float)) and _lim:
+                _anon = _st.get("rss_anon_mb")
+                if isinstance(_anon, (int, float)):
+                    return _anon < 0.9 * _lim
+                _used = _st.get("cgroup_used_mb")
+                if isinstance(_used, (int, float)):
+                    return _used < 0.9 * _lim
         except Exception:
             pass
         return True
