@@ -452,7 +452,7 @@ def _grid_cell(label, value):
 
 def _grid_row(pairs):
     """One row of the 2-column fact grid."""
-    return {"tag": "column_set", "flex_mode": "none", "columns": [
+    return {"tag": "column_set", "flex_mode": "bisect", "columns": [
         {"tag": "column", "width": "weight", "weight": 1,
          "elements": [_grid_cell(label, value)]} for label, value in pairs]}
 
@@ -528,7 +528,7 @@ def build_card(record_id, fields):
                      "content": ("<font color='nht_muted'>NHT bot \u00b7 sent %s "
                                  "(UTC+8) \u00b7 reply to this card to add "
                                  "notes</font>" % ts_str)})
-    elements.append({"tag": "column_set", "flex_mode": "none", "columns": [
+    elements.append({"tag": "column_set", "flex_mode": "trisect", "columns": [
         {"tag": "column", "width": "weight", "weight": 1, "elements": [
             _action_button("btn_confirm", "Approve",
                            "primary", record_id, case_no, "confirm")]},
@@ -568,7 +568,7 @@ def build_result_card(record_id, case_no, decision_key, actor, reason, ts_str):
     elements.append({"tag": "markdown",
                      "content": ("<font color='nht_muted'>NHT bot \u00b7 reply "
                                  "to this card to add notes</font>")})
-    elements.append({"tag": "column_set", "flex_mode": "none", "columns": [
+    elements.append({"tag": "column_set", "flex_mode": "bisect", "columns": [
         {"tag": "column", "width": "weight", "weight": 1, "elements": [
             _action_button("btn_undo", "\u21a9\ufe0f Undo (misclick)",
                            "default", record_id, case_no, "undo")]},
