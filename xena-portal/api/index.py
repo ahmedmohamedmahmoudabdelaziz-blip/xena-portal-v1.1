@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.14.4 nht-card-redesign 2026-12-18"
+XENA_BUILD = "v34.14.6 crm-group-grandtable-mark 2026-12-18"
 PROMPT_VERSION = "v34.12.1"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -12242,12 +12242,15 @@ def rewards_mark():
 
 
 # ═══════════════ v34.13.2 (Ahmed): CRM Group tab — reads the "Group Payload"
-# table (one flat, formula-precomputed row per group to create) and writes
-# back ONLY the editable "Group result" select; the base workflow
-# wkfoBFyuGeEEv7yN then syncs each Grand Table ticket's Group status.
-# Mirrors the Rewards contract end to end: same permission gate, zero-cost
-# open (the frontend Search button fires the only fetch), UAT-first writes
-# with tenant fallback, chunk-100 batch_update. ═══════════════════════════
+# table (one flat, formula-precomputed row per group to create; each row's
+# Request link points at its Grand Table ticket). v34.14.6: NOTHING in the
+# base syncs the Grand Table from the payload's "Group result" (the old
+# "workflow wkfoBFyuGeEEv7yN does it" claim was wrong — no such workflow
+# exists), so the mark route now writes BOTH sides itself: payload Group
+# result AND each linked ticket's Group status, and the queue cross-checks
+# the Grand Table (source of truth) on every search. Mirrors the Rewards
+# contract end to end: same permission gate, zero-cost open, UAT-first
+# writes with tenant fallback, chunk-100 batches. ═══════════════════════
 GROUP_PAYLOAD_TABLE_ID = "tblNGr7JsPRHGzVD"  # "Group Payload" — South Asia Audition Team base
 CONTACTS_TABLE_ID = "tbl41njw2x5qDh2P"       # "Contacts" — org directory: Owners / regional admins / ACMs / Junior ACMs
 
@@ -12291,11 +12294,58 @@ def _crm_groups_permitted(perms):
     return _rewards_permitted(perms)
 
 
+def _crm_batch_get_records(bearer, table_id, rids):
+    """v34.14.6: POST /records/batch_get in chunks of 100 -> {record_id: fields}.
+    One transport retry per chunk; raises RuntimeError on any hard API failure
+    so callers can degrade without half-reading a table."""
+    url = (f"https://open.feishu.cn/open-apis/bitable/v1/apps/{BASE_ID}"
+           f"/tables/{table_id}/records/batch_get")
+    headers = {"Authorization": f"Bearer {bearer}", "Content-Type": "application/json"}
+    out, seen = {}, set()
+    for i in range(0, len(rids), 100):
+        chunk = [r for r in rids[i:i + 100] if not (r in seen or seen.add(r))]
+        if not chunk:
+            continue
+        data = None
+        for attempt in (1, 2):
+            try:
+                resp = feishu_session.post(url, headers=headers,
+                                           json={"record_ids": chunk}, timeout=20)
+                data = resp.json()
+                break
+            except Exception:
+                if attempt == 1:
+                    continue
+                raise
+        if not data or data.get("code") != 0:
+            raise RuntimeError(f"batch_get {data.get('code') if data else 'http'}: "
+                               f"{(data or {}).get('msg', 'transport error')}")
+        for rec in (data.get("data") or {}).get("records") or []:
+            out[rec["record_id"]] = rec.get("fields", {})
+    return out
+
+
+def _crm_grand_status(bearer, rids, deadline):
+    """Grand Table record_id -> its 'Group status' select text. Used by the
+    queue's source-of-truth cross-check; raises so callers can degrade."""
+    recs = _crm_batch_get_records(bearer, REQUESTS_TABLE_ID, rids)
+    out = {}
+    for rid, fields in recs.items():
+        out[rid] = extract_field_text(
+            get_field_local(fields, "Group status")).strip()
+    return out
+
+
 def _crm_group_row(item):
     fields = item.get("fields", {})
     row = {"record_id": item.get("record_id")}
     for out_key, names in _CRM_GROUP_ROW_FIELDS:
         row[out_key] = extract_field_text(get_field_local(fields, *names))
+    # v34.14.6: the Request link -> the Grand Table ticket record(s) behind
+    # this row. The mark route walks it to propagate Group status to the
+    # source of truth, and the queue cross-checks the ticket's Group status
+    # so a row someone already marked in the Grand Table never reappears.
+    row["ticket_rids"] = _crm_link_rids(get_field_local(fields, "Request"))
     return row
 
 
@@ -12552,7 +12602,30 @@ def crm_groups_list():
     # The actionable queue is exactly Group status = "Not created" (Ahmed);
     # status_counts rides along so the tab can note what's parked elsewhere.
     pending = [r for r in rows if r["group_status"] == "Not created"]
-    audit.log(user, "CRM_GROUPS_VIEW", f"{len(pending)} not-created group rows",
+
+    # v34.14.6 (Ahmed: "i think i asked you to use the grand table as this
+    # is the source table"): the Grand Table ticket behind each payload row
+    # gets the final say. batch_get the linked tickets' Group status and
+    # drop rows already marked Created/Failed there — the website queue now
+    # tracks the source of truth, not just the payload's formula mirror. A
+    # check failure never blocks the queue (payload filter still applies).
+    gt_dropped = 0
+    gt_rids = [rid for r in pending for rid in (r.get("ticket_rids") or [])]
+    if gt_rids:
+        try:
+            gt_status = _crm_grand_status(tat, gt_rids, deadline)
+            keep = []
+            for r in pending:
+                states = [gt_status.get(rid, "") for rid in (r.get("ticket_rids") or [])]
+                if any(s in ("Created", "Failed") for s in states):
+                    gt_dropped += 1
+                else:
+                    keep.append(r)
+            pending = keep
+        except Exception as e:
+            contacts_status = contacts_status or f"grand_table_check: {e}"
+    audit.log(user, "CRM_GROUPS_VIEW",
+              f"{len(pending)} not-created group rows ({gt_dropped} dropped by Grand Table)",
               ip=request.headers.get("X-Forwarded-For", request.remote_addr or ""),
               severity="Info")
     return jsonify({
@@ -12569,13 +12642,14 @@ def crm_groups_list():
 @app.route('/api/crm-groups/mark', methods=['POST'])
 @rate_limit(*RATE_LIMIT_RECORDS)
 def crm_groups_mark():
-    """Bulk 'Group result' writer — the ONLY writable field on the Group
-    Payload table (everything else is formula, read-only). One call per
-    click: the checked record_ids get Group result=<result> via
-    /records/batch_update in chunks of 100, and the base workflow
-    wkfoBFyuGeEEv7yN syncs each Grand Table ticket. UAT-first like
-    rewards_mark (the base runs advanced permissions, so the app token can
-    be refused a write even when reads work)."""
+    """v34.14.6: Bulk mark writer for BOTH tables. The checked payload
+    record_ids get Group result=<result> via /records/batch_update in
+    chunks of 100 — then the route walks each row's Request link and writes
+    the SAME result onto the linked Grand Table ticket's 'Group status'
+    select (no base workflow syncs it, so the portal does it itself). The
+    Grand Table is the source of truth; the queue cross-checks it on every
+    search. UAT-first like rewards_mark (the base runs advanced permissions,
+    so the app token can be refused a write even when reads work)."""
     body = request.get_json(silent=True) or {}
     user  = sanitize_text(body.get('user')  or request.form.get('user', ''))
     email = sanitize_text(body.get('email') or request.form.get('email', ''))
@@ -12651,10 +12725,76 @@ def crm_groups_mark():
             failures = failures or [{"chunk": 0, "record_ids": clean_ids[:100],
                                      "error": "Your login token expired — please log out and log back in, then mark again."}]
 
-    audit.log(user, "CRM_GROUPS_MARK", f"marked {marked}/{len(clean_ids)} '{result}' via {used}",
+    # ── v34.14.6: Grand Table propagation (Ahmed: "it mark the payload table
+    # also not grand table"). Walk the marked payload rows' Request links and
+    # write the SAME result onto each linked Grand Table ticket's 'Group
+    # status' select — the source of truth stays in step with the queue.
+    # Rows without a Request link are counted as skipped, not failed.
+    grand_marked, grand_skipped = 0, 0
+    if marked:
+        bearer = uat if (used == "user" and uat) else get_tenant_access_token()
+        try:
+            recs = _crm_batch_get_records(bearer, GROUP_PAYLOAD_TABLE_ID, clean_ids)
+            gt_rids, seen, no_link = [], set(), 0
+            for rid in clean_ids:
+                links = _crm_link_rids(get_field_local(recs.get(rid) or {}, "Request"))
+                if not links:
+                    no_link += 1
+                for gid in links:
+                    if gid not in seen:
+                        seen.add(gid)
+                        gt_rids.append(gid)
+            grand_skipped = no_link
+            if gt_rids:
+                def _grand_pass(bearer_token):
+                    gurl = (f"https://open.feishu.cn/open-apis/bitable/v1/apps/{BASE_ID}"
+                            f"/tables/{REQUESTS_TABLE_ID}/records/batch_update")
+                    gheaders = {"Authorization": f"Bearer {bearer_token}",
+                                "Content-Type": "application/json"}
+                    gmarked, gfails, gdead = 0, [], False
+                    for i in range(0, len(gt_rids), 100):
+                        gchunk = gt_rids[i:i + 100]
+                        gpayload = {"records": [{"record_id": gid, "fields": {"Group status": result}}
+                                                for gid in gchunk]}
+                        for attempt in (1, 2):
+                            try:
+                                resp = feishu_session.post(gurl, headers=gheaders,
+                                                           json=gpayload, timeout=20)
+                                res = resp.json()
+                            except Exception as e:
+                                if attempt == 1:
+                                    continue
+                                gfails.append({"chunk": i // 100, "record_ids": gchunk,
+                                               "error": str(e), "stage": "grand"})
+                                break
+                            if res.get("code") == 0:
+                                gmarked += len(gchunk)
+                                break
+                            if res.get("code") in TOKEN_AUTH_ERROR_CODES:
+                                gdead = True
+                                break
+                            gfails.append({"chunk": i // 100, "record_ids": gchunk,
+                                           "error": f"{res.get('code')}: {res.get('msg')}",
+                                           "stage": "grand"})
+                            break
+                    return gmarked, gfails, gdead
+                gm, gf, gdead = _grand_pass(bearer)
+                if gdead and used == "user" and uat:
+                    gm, gf, _ = _grand_pass(get_tenant_access_token())
+                grand_marked = gm
+                failures.extend(gf)
+        except Exception as e:
+            failures.append({"chunk": 0, "record_ids": clean_ids[:100],
+                            "error": f"grand table propagation failed: {e}",
+                            "stage": "grand"})
+
+    audit.log(user, "CRM_GROUPS_MARK",
+              f"marked {marked}/{len(clean_ids)} '{result}' + {grand_marked} grand tickets"
+              f" (skipped {grand_skipped}) via {used}",
               ip=request.headers.get("X-Forwarded-For", request.remote_addr or ""),
               severity="Info")
     return jsonify({"success": not failures, "marked": marked, "used": used,
+                    "grand_marked": grand_marked, "grand_skipped": grand_skipped,
                     "requested": len(clean_ids), "failures": failures})
 
 
