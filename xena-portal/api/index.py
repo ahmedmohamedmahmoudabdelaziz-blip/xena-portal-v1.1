@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.14.9 ai-month-dates+chat-fill 2026-12-19"
+XENA_BUILD = "v34.14.10 nht-bot-external 2026-12-20"
 PROMPT_VERSION = "v34.14.9"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -22667,6 +22667,13 @@ def _ensure_nht_bot_started():
     if _nht_bot_started:
         return
     _nht_bot_started = True
+    # v34.14.10: env-check BEFORE the import. Importing api.nht_reply_bot
+    # pulls in lark-oapi (WebSocket client + SDK) at module import time --
+    # with the bot moved out to its own Render service, the portal must pay
+    # ZERO import/memory cost when the NHT env vars are absent.
+    if not (os.environ.get("NHT_FEISHU_APP_ID") and os.environ.get("NHT_FEISHU_APP_SECRET")):
+        logger.info("nht_bot_skipped_no_env", pid=os.getpid())
+        return
     try:
         from api.nht_reply_bot import start_bot as _nht_start
     except Exception:
@@ -22703,6 +22710,54 @@ def _ensure_nht_bot_started():
     except Exception as _e:
         logger.warning("nht_bot_start_failed", error=str(_e)[:150])
 
+
+# v34.14.10: always-on memory telemetry. One log line every MEM_SAMPLE_SECONDS
+# (default 300) with rss_anon / rss / cgroup_used / peak_rss / inflight, so the
+# Render log itself shows the per-cycle growth curve (and proves or clears any
+# suspect) without anyone having to poll /api/health. ~Zero cost: one /proc
+# read + one cgroup read per interval, in a daemon thread.
+_MEM_SAMPLE_SECONDS = int(os.environ.get("MEM_SAMPLE_SECONDS", "300"))
+_mem_sample_thread_started = False
+
+
+def _mem_sample_loop():
+    while True:
+        try:
+            _st = _memory_stats()
+            try:
+                with _inflight_lock:
+                    _inf = _inflight
+            except Exception:
+                _inf = -1
+            logger.info(
+                "mem_sample",
+                rss_anon_mb=_st.get("rss_anon_mb"),
+                rss_mb=_st.get("rss_mb"),
+                peak_rss_mb=_st.get("peak_rss_mb"),
+                cgroup_used_mb=_st.get("cgroup_used_mb"),
+                cgroup_limit_mb=_st.get("cgroup_limit_mb"),
+                inflight=_inf,
+                pid=os.getpid(),
+            )
+        except Exception:
+            pass
+        try:
+            time.sleep(max(30, _MEM_SAMPLE_SECONDS))
+        except Exception:
+            time.sleep(300)
+
+
+def _ensure_mem_sampler_started():
+    global _mem_sample_thread_started
+    if _mem_sample_thread_started:
+        return
+    _mem_sample_thread_started = True
+    try:
+        threading.Thread(target=_mem_sample_loop, daemon=True).start()
+    except Exception as _e:
+        logger.warning("mem_sampler_start_failed", error=str(_e)[:150])
+
+
 def _start_boot_machinery(reason):
     """v34.11.12 -- ROOT CAUSE of the 60s warm-gate expiry, the "zero rows"
     health reads and the 512MB OOM kills (proven by the 2026-12-06 00:07 boot
@@ -22726,6 +22781,7 @@ def _start_boot_machinery(reason):
     global _watch_thread_started, _heartbeat_thread_started
     global _bg_thread_started, _bg_points_thread_started
     global _BOOT_DEFER_REQUESTS, _BOOT_DEFER_POINTS
+    global _mem_sample_thread_started
     if not _BOOT_SYNC_WANTED:
         return
     _pid = os.getpid()
@@ -22742,6 +22798,7 @@ def _start_boot_machinery(reason):
         _heartbeat_thread_started = False
         _bg_thread_started = False
         _bg_points_thread_started = False
+        _mem_sample_thread_started = False
         _HYDRATE_DONE.clear()
         _BOOT_HYDRATING = True
         _BOOT_HYDRATING_SINCE = time.time()
@@ -22762,6 +22819,10 @@ def _start_boot_machinery(reason):
             pass
         try:
             ensure_points_sync_started()
+        except Exception:
+            pass
+        try:
+            _ensure_mem_sampler_started()
         except Exception:
             pass
         try:
