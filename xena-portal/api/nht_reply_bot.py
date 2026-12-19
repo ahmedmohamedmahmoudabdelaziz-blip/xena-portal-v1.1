@@ -1204,7 +1204,12 @@ class NHTBot:
             log.warning("evidence notify %s failed: %s", rid, e)
 
     def _record_by_card_msg(self, message_id):
-        conds = [{"field_name": "Chinese card message ID", "operator": "is", "value": [message_id]}]
+        # v34.14.12: "is" -> "contains". The field can hold MULTIPLE card
+        # message IDs (one per receiver, joined) -- a reply/callback carrying
+        # any one receiver's mid must still match the case. "contains" is a
+        # substring match on the text field, so a single-ID field still
+        # matches exactly as before (strictly more permissive, no regression).
+        conds = [{"field_name": "Chinese card message ID", "operator": "contains", "value": [message_id]}]
         try:
             recs = self.api.search_records(conds, None, 1)
         except Exception:
