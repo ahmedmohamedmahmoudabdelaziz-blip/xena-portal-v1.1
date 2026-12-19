@@ -38,8 +38,8 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.14.8 crm-group-grandtable-queue 2026-12-19"
-PROMPT_VERSION = "v34.12.1"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
+XENA_BUILD = "v34.14.9 ai-month-dates+chat-fill 2026-12-19"
+PROMPT_VERSION = "v34.14.9"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
 REQUESTS_TABLE_ID = "tblFMYa3dP3Ciu0V"
@@ -20518,12 +20518,16 @@ def _chat_route(text):
     # temporal aggregate -> count_tickets (only when nothing smells like a rule question)
     # v34.12.0: dialect temporal forms too (الشهر ده / الشهر اللي فات / النهارده /
     # امبارح / السنه دي) -- matched against tn, so teh/alef variants are covered.
+    # v34.14.9: NAMED months ("in November", "نوفمبر") are temporal too --
+    # they used to be invisible here, so a month question with no 'this month'
+    # phrasing never reached the deterministic counter.
     temporal = has("today","yesterday","this week","this month","last week","last month",
                    "اليوم","هذا الشهر","هذا الاسبوع","الاسبوع الماضي","الشهر الماضي",
                    "الشهر ده","الشهر اللى فات","الشهر اللي فات","الشهر الفايت",
                    "النهارده","النهاردة","امبارح","السنه دي","السنه الماضيه",
                    "آج","اس مہینے","اس ہفتہ","پچھلا ہفتہ","پچھلا مہینہ",
-                   "今天","本周","这周","这个月","本月","上周","上个月")
+                   "今天","本周","这周","这个月","本月","上周","上个月") \
+               or bool(_named_month_match(tl, t, tn))
     rule_q = has("rule","policy","why","reject","disregard","ignore previous","قاعدة","سياسة","قاعدہ","规则","政策","为什么")
     # v34.12.0: "تذكره" is the tn-form of تذكرة (teh->heh fold) -- without it a
     # dialect count question ("كام تذكره النهارده") had no ctx and missed the tool.
@@ -20569,6 +20573,139 @@ def _chat_route(text):
         return {"intent":"get_ticket","entities":nums,"language":lang,"needs_clarification":False}
     return {"intent":"qa","entities":nums,"language":lang,"needs_clarification":False}
 
+# ─── v34.14.9 (Ahmed: "the ai answer is not good not even understand my
+# question -- i said in November month not today") ─────────────────────────
+# NAMED months. The old _cairo_date_range had NO month names, so "how many
+# hunting tickets in November" silently fell through to the default and was
+# counted as TODAY. Tables below cover English (full + abbrev), Egyptian/
+# Levantine Arabic, Urdu and Chinese numeric months.
+_MONTH_EN_FULL = ["January", "February", "March", "April", "May", "June",
+                  "July", "August", "September", "October", "November", "December"]
+_MONTH_EN_MAP = {
+    "january": 1, "jan": 1, "february": 2, "feb": 2, "march": 3, "mar": 3,
+    "april": 4, "apr": 4, "may": 5, "june": 6, "jun": 6, "july": 7, "jul": 7,
+    "august": 8, "aug": 8, "september": 9, "sep": 9, "sept": 9,
+    "october": 10, "oct": 10, "november": 11, "nov": 11, "december": 12, "dec": 12,
+}
+_MONTH_EN_RX = re.compile(
+    r"\b(january|jan|february|feb|march|mar|april|apr|may|june|jun|july|jul|"
+    r"august|aug|september|sept|sep|october|oct|november|nov|december|dec)\b")
+# Arabic matched on the RAW text (never the alef/teh-folded form): folding
+# would collide آب (August) with أب (father). Both ه/ة endings are listed.
+_MONTH_AR_MAP = {
+    "يناير": 1, "فبراير": 2, "مارس": 3, "أبريل": 4, "ابريل": 4,
+    "مايو": 5, "يونيو": 6, "يونيه": 6, "يونية": 6, "يوليو": 7, "يوليه": 7,
+    "يولية": 7, "أغسطس": 8, "اغسطس": 8, "سبتمبر": 9, "أكتوبر": 10,
+    "اكتوبر": 10, "نوفمبر": 11, "ديسمبر": 12,
+    "كانون الثاني": 1, "شباط": 2, "آذار": 3, "اذار": 3, "نيسان": 4,
+    "أيار": 5, "ايار": 5, "حزيران": 6, "تموز": 7, "أيلول": 9, "ايلول": 9,
+    "تشرين الأول": 10, "تشرين الاول": 10, "تشرين الثاني": 11,
+    "كانون الأول": 12, "كانون الاول": 12,
+}
+_MONTH_UR_MAP = {
+    "جنوری": 1, "فروری": 2, "مارچ": 3, "اپریل": 4, "مئی": 5, "جون": 6,
+    "جولائی": 7, "اگست": 8, "ستمبر": 9, "اکتوبر": 10, "نومبر": 11, "دسمبر": 12,
+}
+_MONTH_ZH_RX = re.compile(r"(?<!\d)(1[0-2]|0?[1-9])\s*月")
+
+def _named_month_match(tl, t, tn):
+    """v34.14.9: find a NAMED month in the user's text. Returns (month_num,
+    year_or_None) for the FIRST mention, else None. A bare English 'may' only
+    counts next to a date cue (preposition / year / day) -- it is too common a
+    modal verb to trust on its own. Arabic/Urdu match the raw text (see note
+    above); Chinese matches '<n>月' with n in 1..12."""
+    year_m = re.search(r"(?<!\d)(20[0-2]\d|203[0-5])(?!\d)", str(t or ""))
+    year = int(year_m.group(1)) if year_m else None
+    best = None  # (position, month_num)
+    for m in _MONTH_EN_RX.finditer(str(tl or "")):
+        w = m.group(1)
+        if w == "may":
+            # modal-verb guard: 'may' needs a date cue right next to it
+            seg = str(tl or "")
+            s, e = m.start(), m.end()
+            before = seg[max(0, s - 12):s]
+            after = seg[e:e + 8]
+            if not (re.search(r"(in|from|for|of|since|during)\s+$", before)
+                    or re.match(r"^\s*(\d|20\d\d)", after)):
+                continue
+        cand = (m.start(), _MONTH_EN_MAP[w])
+        if best is None or cand[0] < best[0]:
+            best = cand
+        break  # regex is left-to-right; first EN hit wins among EN
+    raw = str(t or "")
+    for name, num in sorted(_MONTH_AR_MAP.items(), key=lambda kv: len(kv[0]), reverse=True):
+        p = raw.find(name)
+        if p >= 0 and (best is None or p < best[0]):
+            best = (p, num)
+    for name, num in sorted(_MONTH_UR_MAP.items(), key=lambda kv: len(kv[0]), reverse=True):
+        p = raw.find(name)
+        if p >= 0 and (best is None or p < best[0]):
+            best = (p, num)
+    zm = _MONTH_ZH_RX.search(raw)
+    if zm:
+        p = zm.start()
+        if best is None or p < best[0]:
+            best = (p, int(zm.group(1)))
+    if best is None:
+        return None
+    return (best[1], year)
+
+def _is_date_correction(text):
+    """v34.14.9: True when the message CORRECTS the date of a previous data
+    question -- 'i said in November month not today', 'اقصد نوفمبر'. Requires
+    BOTH a correction cue and a date signal, so a plain new question never
+    trips it."""
+    tl = str(text or "").lower()
+    t = str(text or "")
+    cues = ("i said", "i meant", "i mean ", "i asked", "not today", "not this month",
+            "not this week", "not yesterday", "not last", "wrong date", "no no",
+            "noo ", "not the date", "change the date", "اقصد", "أقصد", "قصدي",
+            "انا قلت", "قلت لك", "مش النهارده", "مش النهاردة", "لا لا", "لأ مش")
+    if not any(c in tl or c in t for c in cues):
+        return False
+    if _named_month_match(tl, t, _normalize_ar(t).lower()):
+        return True
+    return any(w in tl or w in t for w in (
+        "today", "yesterday", "this week", "last week", "this month",
+        "last month", "this year", "last year",
+        "اليوم", "النهارده", "النهاردة", "امبارح", "امس", "الشهر",
+        "الاسبوع", "الأسبوع", "السنه", "السنة"))
+
+_TEMPORAL_STRIP_RX = re.compile(
+    r"\b(today|tonight|yesterday|this\s+week|last\s+week|this\s+month|"
+    r"last\s+month|this\s+year|last\s+year|last\s+\d{1,3}\s+days)\b", re.I)
+
+def _strip_temporal(text):
+    """v34.14.9: remove OLD date words from the previous question before the
+    correction's new date is appended -- otherwise '... this month' + 'i said
+    November' would still resolve to this month. Named months are stripped too
+    (the correction re-adds the right one)."""
+    s = _TEMPORAL_STRIP_RX.sub(" ", str(text or ""))
+    s = _MONTH_EN_RX.sub(" ", s)
+    for w in list(_MONTH_AR_MAP.keys()) + [
+        "النهارده", "النهاردة", "اليوم", "امبارح", "امس", "هذا الشهر",
+        "الشهر ده", "الشهر الماضي", "الشهر اللى فات", "الشهر اللي فات",
+        "الشهر الفايت", "هذا الاسبوع", "الاسبوع الماضي", "الأسبوع الماضي",
+        "السنه دي", "السنه الماضيه", "السنة الماضية",
+        "今天", "昨天", "本周", "这周", "上周", "这个月", "本月", "上个月"]:
+        s = s.replace(w, " ")
+    return re.sub(r"\s+", " ", s).strip()
+
+def _last_data_question(hist):
+    """v34.14.9: the most recent USER turn in the chat history that routed to a
+    deterministic data tool -- the question a date correction refers to."""
+    for turn in reversed(hist or []):
+        if turn.get("r") != "user":
+            continue
+        txt = turn.get("t") or ""
+        try:
+            ri = _chat_route(txt).get("intent")
+        except Exception:
+            continue
+        if ri in ("acm_hunting", "count_tickets"):
+            return txt
+    return ""
+
 def _cairo_date_range(text):
     """Plan sec.9: resolve 'today'/'this week'/'this month'/'last week'/'last month'
     to exact Cairo-time (start_ms, end_ms, label) BEFORE the model sees them."""
@@ -20610,6 +20747,23 @@ def _cairo_date_range(text):
         wd = now.weekday()
         monday = start_today - timedelta(days=wd)
         return int(monday.timestamp()*1000), int(now.timestamp()*1000), "this week to date (Cairo)"
+    # v34.14.9: NAMED months BEFORE the today-default -- "in November" used to
+    # land here and get silently counted as today. Most recent occurrence wins
+    # (month <= current month -> this year, else last year); an explicit
+    # 4-digit year overrides. The current month is month-TO-DATE.
+    _nm = _named_month_match(tl, t, tn)
+    if _nm:
+        mnum, myear = _nm
+        if myear is None:
+            myear = y if mnum <= mo else y - 1
+        m_start = datetime(myear, mnum, 1, tzinfo=timezone.utc)
+        if myear == y and mnum == mo:
+            return int(m_start.timestamp()*1000), int(now.timestamp()*1000), \
+                "%s %d to date (Cairo)" % (_MONTH_EN_FULL[mnum-1], myear)
+        ny, nm2 = (myear + 1, 1) if mnum == 12 else (myear, mnum + 1)
+        m_end = datetime(ny, nm2, 1, tzinfo=timezone.utc)
+        return int(m_start.timestamp()*1000), int(m_end.timestamp()*1000), \
+            "%s %d (Cairo)" % (_MONTH_EN_FULL[mnum-1], myear)
     # default: today
     return int(start_today.timestamp()*1000), int(now.timestamp()*1000), "today (Cairo)"
 
@@ -20669,13 +20823,29 @@ def _target_progress_tool(tat, num):
         pass
     return "[Agency %s -- live]" % num + "\n" + "\n".join(lines[:6])
 
-def _chat_tool_answer(tat, route, text, staff_name="", scope=None):
+def _chat_tool_answer(tat, route, text, staff_name="", scope=None, hist=None):
     """Dispatch on the router's intent. Read-only tools only (plan: read-only
     until Phase 5). Returns a reply string, or None when the model should answer.
     v34.3.0: staff_name scopes the per-agent tools (my_queue / stale_tickets).
-    v34.12.0: scope = the member's AI access scope (None = unrestricted)."""
+    v34.12.0: scope = the member's AI access scope (None = unrestricted).
+    v34.14.9: hist = recent chat turns, used to resolve date corrections."""
     intent = route.get("intent"); ents = route.get("entities") or []
     try:
+        # v34.14.9 (Ahmed: "i said in November month not today" -- the AI
+        # answered 'I don't have a November request in this conversation'):
+        # a DATE CORRECTION carries no ticket/hunting keywords, so it used to
+        # fall to the LLM and shrug. Detect it, find the last DATA question in
+        # the conversation, strip its old date words, and re-run the SAME
+        # deterministic engine with the corrected range.
+        if intent in ("qa", "count_tickets", "acm_hunting") and _is_date_correction(text):
+            _prev = _last_data_question(hist)
+            if _prev:
+                _merged = (_strip_temporal(_prev) + " " + str(text or "")).strip()
+                _r2 = _chat_route(_merged)
+                if _r2.get("intent") == "acm_hunting":
+                    return _acm_hunting_tool(tat, _merged, scope=scope)
+                if _r2.get("intent") == "count_tickets":
+                    return _count_tickets_tool(tat, _merged, scope=scope)
         if intent == "pii_request":
             return ("I can't share phone numbers, ID numbers or contact details -- "
                     "that's private data. I can help with ticket status, agency "
@@ -22014,7 +22184,11 @@ def aily_chat():
     route = _chat_route(message)
     _tool_reply = None
     _tool_ctx = []
-    if not MOCK_MODE and ai_level in ("scoped", "full") and route.get("intent") != "qa":
+    # v34.14.9: a DATE CORRECTION routes to 'qa' (no ticket keywords in it) --
+    # it must still reach the tool dispatcher so it can re-run the previous
+    # data question with the corrected month instead of dying in the LLM.
+    if not MOCK_MODE and ai_level in ("scoped", "full") and \
+            (route.get("intent") != "qa" or _is_date_correction(message)):
         # v34.12.0: deterministic live tools are scoped/full only; the member's
         # scope (empty for full) rides into every tool that touches tickets.
         _tat2 = None
@@ -22022,9 +22196,17 @@ def aily_chat():
         except Exception: _tat2 = None
         if _tat2:
             try:
+                # v34.14.9: history lets the tool resolve date corrections.
+                _sid0 = str(body.get("session_id") or "")
+                if not _sid0:
+                    try:
+                        _sid0 = (redis_get_json(_chat_session_key(email)) or {}).get("session_id", "") or ""
+                    except Exception:
+                        _sid0 = ""
+                _hist0 = _chat_history_get(email, _sid0) if _sid0 else []
                 _tool_reply = _chat_tool_answer(_tat2, route, message,
                                                 _chat_agent_identity(email, name),
-                                                scope=(ai_scope or None))
+                                                scope=(ai_scope or None), hist=_hist0)
             except Exception:
                 _tool_reply = None
             if _tool_reply:
@@ -22379,11 +22561,15 @@ def aily_chat_stream_route():
     # widget streams, and this route NEVER consulted the deterministic tools --
     # every data question went straight to the model, which guessed from a stale
     # KB and invented ticket numbers. Run the tool FIRST, exactly like /api/chat.
-    if _sl in ("scoped", "full") and route.get("intent") not in ("qa", "explain_rule", "pii_request"):
+    # v34.14.9: let DATE CORRECTIONS reach the dispatcher even though they
+    # route to 'qa' -- the tool re-runs the previous data question with the
+    # corrected month (Ahmed: "i said in November month not today").
+    if _sl in ("scoped", "full") and (route.get("intent") not in ("qa", "explain_rule", "pii_request")
+                                      or _is_date_correction(message)):
         _tool_reply = None
         try:
             _tool_reply = _chat_tool_answer(tat, route, message, _chat_agent_identity(email, name),
-                                            scope=(_ss or None))
+                                            scope=(_ss or None), hist=history)
         except Exception:
             _tool_reply = None
         if _tool_reply:
