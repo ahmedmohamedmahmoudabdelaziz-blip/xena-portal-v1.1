@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.14.10 nht-bot-external 2026-12-20"
+XENA_BUILD = "v34.14.11 nht-bot-sandbox 2026-12-20"
 PROMPT_VERSION = "v34.14.9"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -3816,9 +3816,17 @@ _inflight_lock = threading.Lock()
 
 
 def _mem_used_mb(m):
+    # v34.14.11: cgroup_used counts EVERY process in the container, including
+    # the NHT bot child (which has its own cap + supervisor). Subtract the
+    # bot's sampled RSS from the cgroup leg so bot memory can never trigger
+    # a WORKER recycle -- the supervisor restarts the bot on its own.
     anon = m.get("rss_anon_mb") or m.get("rss_mb") or 0.0
     cg = m.get("cgroup_used_mb")
     cg = cg if isinstance(cg, (int, float)) else 0.0
+    try:
+        cg = max(0.0, cg - (_nht_bot_rss_mb or 0.0))
+    except Exception:
+        pass
     return max(cg, anon + _NONANON_MB)
 
 
@@ -22657,9 +22665,86 @@ _boot_start_lock = threading.Lock()
 # Chinese"=Send & no card message ID -> interactive card with working
 # Confirm/Reject buttons -> writes Chinese Outcome / notes / reply attachment /
 # DONE reactions back to the SAME NHT base table. Env-gated: without
-# NHT_FEISHU_APP_ID/SECRET it stays off (start_bot no-ops). mem_guard wired to
-# the cgroup reader so the bot yields under memory pressure.
+# NHT_FEISHU_APP_ID/SECRET it stays off (no child process, no import).
+# v34.14.11: the bot runs as a supervised CHILD PROCESS (bot_runner.py) --
+# its memory is capped (NHT_BOT_MAX_MB) and restarted independently, so bot
+# growth can no longer recycle or OOM the web worker.
 _nht_bot_started = False
+_nht_bot_proc = None        # subprocess.Popen handle for the bot child
+_nht_bot_rss_mb = 0.0       # last sampled child RSS; _mem_used_mb subtracts it
+_NHT_BOT_MAX_MB = float(os.environ.get("NHT_BOT_MAX_MB", "140"))
+
+
+def _nht_bot_child_rss_mb(pid):
+    try:
+        with open("/proc/%d/status" % pid) as _f:
+            for _ln in _f:
+                if _ln.startswith("VmRSS:"):
+                    return round(int(_ln.split()[1]) / 1024.0, 1)
+    except Exception:
+        pass
+    return 0.0
+
+
+def _nht_spawn_bot():
+    """Spawn the NHT bot as a CHILD PROCESS (api/bot_runner.py), never
+    in-process. PR_SET_PDEATHSIG(SIGKILL) ties the child to this worker's
+    life: when the recycler os._exit(0)s the worker, the bot dies with it
+    and the respawned worker spawns a fresh one -- no orphaned duplicate
+    bots, no double cards."""
+    global _nht_bot_proc
+    import subprocess
+    _runner = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot_runner.py")
+
+    def _deathsig():
+        try:
+            import ctypes
+            ctypes.CDLL("libc.so.6").prctl(1, 9)  # PR_SET_PDEATHSIG, SIGKILL
+        except Exception:
+            pass
+
+    try:
+        _nht_bot_proc = subprocess.Popen([sys.executable, _runner], preexec_fn=_deathsig)
+        logger.info("nht_bot_spawned", pid=os.getpid(), bot_pid=_nht_bot_proc.pid)
+    except Exception as _e:
+        logger.warning("nht_bot_spawn_failed", error=str(_e)[:150])
+        _nht_bot_proc = None
+
+
+def _nht_bot_supervisor():
+    """Every 30s: sample the bot child's RSS (exposed to _mem_used_mb and
+    mem_sample); respawn it if it died, or kill+respawn it when it crosses
+    NHT_BOT_MAX_MB. The bot's logic is poll-based, so a restart loses
+    nothing: the next poll picks up every waiting record, and a card
+    click during the ~10s restart window just needs a retry. The WORKER
+    never restarts for bot memory again."""
+    global _nht_bot_rss_mb
+    while True:
+        try:
+            time.sleep(30)
+            _p = _nht_bot_proc
+            if _p is None:
+                continue
+            if _p.poll() is not None:
+                logger.warning("nht_bot_died", code=_p.returncode)
+                _nht_spawn_bot()
+                continue
+            _rss = _nht_bot_child_rss_mb(_p.pid)
+            _nht_bot_rss_mb = _rss
+            if _rss > _NHT_BOT_MAX_MB:
+                logger.warning("nht_bot_restarted_memory", bot_pid=_p.pid,
+                               bot_rss_mb=_rss, max_mb=_NHT_BOT_MAX_MB)
+                try:
+                    _p.kill()
+                except Exception:
+                    pass
+                try:
+                    _p.wait(timeout=10)
+                except Exception:
+                    pass
+                _nht_spawn_bot()
+        except Exception:
+            pass
 
 
 def _ensure_nht_bot_started():
@@ -22667,48 +22752,16 @@ def _ensure_nht_bot_started():
     if _nht_bot_started:
         return
     _nht_bot_started = True
-    # v34.14.10: env-check BEFORE the import. Importing api.nht_reply_bot
-    # pulls in lark-oapi (WebSocket client + SDK) at module import time --
-    # with the bot moved out to its own Render service, the portal must pay
-    # ZERO import/memory cost when the NHT env vars are absent.
+    # v34.14.10/11: env-check BEFORE any bot work. With the NHT env vars
+    # absent the portal pays ZERO bot cost (no child process, no import).
     if not (os.environ.get("NHT_FEISHU_APP_ID") and os.environ.get("NHT_FEISHU_APP_SECRET")):
         logger.info("nht_bot_skipped_no_env", pid=os.getpid())
         return
+    _nht_spawn_bot()
     try:
-        from api.nht_reply_bot import start_bot as _nht_start
-    except Exception:
-        try:
-            from nht_reply_bot import start_bot as _nht_start
-        except Exception as _e:
-            logger.warning("nht_bot_import_failed", error=str(_e)[:150])
-            return
-
-    def _nht_mem_ok():
-        try:
-            _st = _memory_stats()
-            _lim = _st.get("cgroup_limit_mb")
-            # v34.14.7: judge by ANONYMOUS RSS, not cgroup memory.current.
-            # The cgroup figure includes reclaimable page cache and pins at
-            # ~100% on Render's 512MB instance (2026-12-18 live: 511.9/512MB
-            # while rss_anon was ~332MB), which permanently paused the bot's
-            # 60s poller and its image-attachment handling. rss_anon is the
-            # honest numerator; cgroup stays as fallback when /proc is gone.
-            if isinstance(_lim, (int, float)) and _lim:
-                _anon = _st.get("rss_anon_mb")
-                if isinstance(_anon, (int, float)):
-                    return _anon < 0.9 * _lim
-                _used = _st.get("cgroup_used_mb")
-                if isinstance(_used, (int, float)):
-                    return _used < 0.9 * _lim
-        except Exception:
-            pass
-        return True
-
-    try:
-        _nht_start(mem_guard=_nht_mem_ok)
-        logger.info("nht_bot_started", pid=os.getpid())
+        threading.Thread(target=_nht_bot_supervisor, daemon=True).start()
     except Exception as _e:
-        logger.warning("nht_bot_start_failed", error=str(_e)[:150])
+        logger.warning("nht_bot_supervisor_failed", error=str(_e)[:150])
 
 
 # v34.14.10: always-on memory telemetry. One log line every MEM_SAMPLE_SECONDS
@@ -22737,6 +22790,8 @@ def _mem_sample_loop():
                 cgroup_used_mb=_st.get("cgroup_used_mb"),
                 cgroup_limit_mb=_st.get("cgroup_limit_mb"),
                 inflight=_inf,
+                bot_pid=(_nht_bot_proc.pid if _nht_bot_proc else None),
+                bot_rss_mb=_nht_bot_rss_mb,
                 pid=os.getpid(),
             )
         except Exception:
