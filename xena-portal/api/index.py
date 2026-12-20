@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.14.13 nht-bot-watchdog 2026-12-20"
+XENA_BUILD = "v34.14.14 nht-bot-spawn-fix 2026-12-20"
 PROMPT_VERSION = "v34.14.9"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -22703,38 +22703,28 @@ def _nht_bot_child_rss_mb(pid):
 
 def _nht_spawn_bot():
     """Spawn the NHT bot as a CHILD PROCESS (api/bot_runner.py), never
-    in-process. PR_SET_PDEATHSIG(SIGKILL) ties the child to this worker's
-    life: when the recycler os._exit(0)s the worker, the bot dies with it
-    and the respawned worker spawns a fresh one -- no orphaned duplicate
-    bots, no double cards. v34.14.13: if the preexec_fn path itself fails
-    (fork+preexec from a multithreaded gthread worker can raise), retry
-    WITHOUT it -- a plain child reaped by the supervisor beats no bot."""
+    in-process, and NEVER with preexec_fn: v34.14.11/13's preexec deathsig
+    spawn intermittently DEADLOCKED in the multithreaded gthread worker
+    (fork copies glibc malloc/dlopen locks held by other threads; the child
+    hangs inside preexec ctypes, the parent blocks on the error pipe forever
+    -- spawn_ts set, no success, no failure, supervisor thread wedged). The
+    parent-death guarantee now lives INSIDE bot_runner.py (pdeathsig set by
+    the child itself + a ppid watchdog thread), which has no fork hazard."""
     global _nht_bot_proc, _nht_bot_spawn_ts, _nht_bot_restarts
     global _nht_bot_spawn_failures, _nht_bot_last_error
     import subprocess
     _runner = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot_runner.py")
 
-    def _deathsig():
-        try:
-            import ctypes
-            ctypes.CDLL("libc.so.6").prctl(1, 9)  # PR_SET_PDEATHSIG, SIGKILL
-        except Exception:
-            pass
-
     _nht_bot_spawn_ts = time.time()
     try:
-        _nht_bot_proc = subprocess.Popen([sys.executable, _runner], preexec_fn=_deathsig)
-    except Exception as _e:
-        logger.warning("nht_bot_spawn_preexec_failed", error=str(_e)[:150])
-        try:
-            _nht_bot_proc = subprocess.Popen([sys.executable, _runner])
-        except Exception as _e2:
-            _nht_bot_proc = None
-            _nht_bot_spawn_failures += 1
-            _nht_bot_last_error = str(_e2)[:150]
-            logger.warning("nht_bot_spawn_failed", error=_nht_bot_last_error,
-                           failures=_nht_bot_spawn_failures)
-            return
+        _nht_bot_proc = subprocess.Popen([sys.executable, _runner])
+    except Exception as _e2:
+        _nht_bot_proc = None
+        _nht_bot_spawn_failures += 1
+        _nht_bot_last_error = str(_e2)[:150]
+        logger.warning("nht_bot_spawn_failed", error=_nht_bot_last_error,
+                       failures=_nht_bot_spawn_failures)
+        return
     _nht_bot_restarts += 1
     _nht_bot_spawn_failures = 0
     _nht_bot_last_error = ""
