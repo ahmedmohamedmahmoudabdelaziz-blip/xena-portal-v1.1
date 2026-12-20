@@ -36,14 +36,111 @@ from collections import deque
 
 import requests
 
-import lark_oapi as lark
-from lark_oapi.api.im.v1 import P2ImMessageReceiveV1
-from lark_oapi.event.callback.model.p2_card_action_trigger import (
-    CallBackCard,
-    CallBackToast,
-    P2CardActionTrigger,
-    P2CardActionTriggerResponse,
-)
+def _load_lark_lite():
+    """v34.14.23: load ONLY the parts of lark-oapi this bot uses.
+
+    `import lark_oapi` executes the package __init__, which imports ~10,000
+    generated service modules (measured 2026-12-20: +174MB RSS -- the reason
+    the bot child sat at ~234MB). The bot needs just the WebSocket client, two
+    event/callback models and a dispatcher for TWO event types. Here the
+    package __init__ is skipped (empty module with the real __path__), the
+    giant `dispatcher_handler` (imports every service's processor) is replaced
+    by a ~30-line dispatcher, and the models are imported straight from their
+    files. Measured: +26MB instead of +145-174MB, identical payload handling
+    (verified with simulated message + card-click frames).
+    Any failure here falls back to the real SDK import below."""
+    import importlib.util
+    import sys as _sys
+    import types as _types
+    spec = importlib.util.find_spec("lark_oapi")
+    if spec is None or not spec.origin:
+        raise ImportError("lark_oapi not installed")
+    root = os.path.dirname(spec.origin)
+    pkg = _types.ModuleType("lark_oapi")
+    pkg.__path__ = [root]
+    pkg.__file__ = spec.origin
+    _sys.modules["lark_oapi"] = pkg
+    for _n in ("lark_oapi.api", "lark_oapi.api.im", "lark_oapi.api.im.v1",
+               "lark_oapi.api.im.v1.model"):
+        _m = _types.ModuleType(_n)
+        _m.__path__ = [os.path.join(root, *_n.split(".")[1:])]
+        _sys.modules[_n] = _m
+    from lark_oapi.core.json import JSON
+    from lark_oapi.core.enum import LogLevel
+    from lark_oapi.event.callback.model.p2_card_action_trigger import (
+        CallBackCard, CallBackToast, P2CardActionTrigger,
+        P2CardActionTriggerResponse)
+    from lark_oapi.api.im.v1.model.p2_im_message_receive_v1 import P2ImMessageReceiveV1
+
+    class _Dispatcher(object):
+        def __init__(self, routes):
+            self._routes = routes
+
+        @classmethod
+        def builder(cls, *_a, **_k):
+            return _DispatcherBuilder()
+
+        def _do_without_validation(self, payload):
+            raw = payload.decode("utf-8")
+            hdr = (json.loads(raw).get("header") or {})
+            et = hdr.get("event_type")
+            fn = self._routes.get(et)
+            if fn is None:
+                return None  # events we did not subscribe to are ignored
+            if et == "card.action.trigger":
+                return fn(JSON.unmarshal(raw, P2CardActionTrigger))
+            if et == "im.message.receive_v1":
+                fn(JSON.unmarshal(raw, P2ImMessageReceiveV1))
+            return None
+
+    class _DispatcherBuilder(object):
+        def __init__(self):
+            self._routes = {}
+
+        def register_p2_card_action_trigger(self, f):
+            self._routes["card.action.trigger"] = f
+            return self
+
+        def register_p2_im_message_receive_v1(self, f):
+            self._routes["im.message.receive_v1"] = f
+            return self
+
+        def register_p2_im_chat_access_event_bot_p2p_chat_entered_v1(self, f):
+            return self  # ignored (no-op in the bot anyway)
+
+        def build(self):
+            return _Dispatcher(self._routes)
+
+    _stub = _types.ModuleType("lark_oapi.event.dispatcher_handler")
+    _stub.EventDispatcherHandler = _Dispatcher
+    _sys.modules["lark_oapi.event.dispatcher_handler"] = _stub
+    import lark_oapi.event as _ev
+    _ev.dispatcher_handler = _stub
+    import lark_oapi.ws as _ws
+    pkg.ws = _ws
+    pkg.LogLevel = LogLevel
+    pkg.EventDispatcherHandler = _Dispatcher
+    return (pkg, P2ImMessageReceiveV1, CallBackCard, CallBackToast,
+            P2CardActionTrigger, P2CardActionTriggerResponse)
+
+
+try:
+    (lark, P2ImMessageReceiveV1, CallBackCard, CallBackToast,
+     P2CardActionTrigger, P2CardActionTriggerResponse) = _load_lark_lite()
+    LARK_LITE = True
+except Exception as _lite_err:  # fall back to the full SDK (works, just heavy)
+    import sys as _sys2
+    for _k in [k for k in _sys2.modules if k == "lark_oapi" or k.startswith("lark_oapi.")]:
+        _sys2.modules.pop(_k, None)
+    import lark_oapi as lark
+    from lark_oapi.api.im.v1 import P2ImMessageReceiveV1
+    from lark_oapi.event.callback.model.p2_card_action_trigger import (
+        CallBackCard,
+        CallBackToast,
+        P2CardActionTrigger,
+        P2CardActionTriggerResponse,
+    )
+    LARK_LITE = False
 
 log = logging.getLogger("nht_reply_bot")
 

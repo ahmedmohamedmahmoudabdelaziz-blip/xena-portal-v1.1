@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.14.22 nht-bot-supervisor-globals 2026-12-20"
+XENA_BUILD = "v34.14.23 nht-bot-lark-lite 2026-12-21"
 PROMPT_VERSION = "v34.14.9"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -22698,7 +22698,9 @@ _nht_bot_last_error = ""    # last spawn error, surfaced in /api/health
 # (worker anon ~120MB + bot ~234MB = ~355MB, well under the 512 cgroup, so
 # there is headroom). 320 leaves ~86MB of bot headroom before the kill-cap
 # engages; env NHT_BOT_MAX_MB still overrides.
-_NHT_BOT_MAX_MB = float(os.environ.get("NHT_BOT_MAX_MB", "320"))
+# v34.14.23: bot child is ~60MB now (lark-lite shim, was ~234MB with the full SDK);
+# 160MB leaves 2x headroom and still kills a runaway before it can threaten the worker.
+_NHT_BOT_MAX_MB = float(os.environ.get("NHT_BOT_MAX_MB", "160"))
 # v34.14.13: kill-for-memory only after this many CONSECUTIVE over-cap 30s
 # samples (default 3 = 90s) -- a transient spike (image download etc.) never
 # restarts the bot. v34.14.11 killed on ONE sample at 140MB, which could
