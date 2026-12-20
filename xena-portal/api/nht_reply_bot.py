@@ -952,7 +952,10 @@ class NHTBot:
             new = (cur + "\n" + line).strip() if cur else line
             if len(new) > 9000:
                 new = new[-9000:]
-            self.api.update_record(rid, {FN_NOTE: new})
+            # v34.14.17: return the write result so callers can TELL the user
+            # a DONE-reacted reply failed to save -- a silent loss would make
+            # the fast DONE reaction a lie.
+            return self.api.update_record(rid, {FN_NOTE: new})
 
     def _reload_card(self, rid):
         d = self.api.call("GET", "/bitable/v1/apps/%s/tables/%s/records/%s" % (BASE_TOKEN, TABLE_ID, rid))
@@ -1053,11 +1056,16 @@ class NHTBot:
         try:
             who = self._actor_name(sender_open_id, rid)
             if text:
-                self._append_note(rid, "[Reply] %s \u00b7 %s: %s" % (who, ts_str, text[:1000]))
+                note_ok = self._append_note(rid, "[Reply] %s \u00b7 %s: %s" % (who, ts_str, text[:1000]))
+                if not note_ok:
+                    # v34.14.17: the DONE reaction already fired -- if the
+                    # note write failed, say so instead of silently losing it.
+                    self.api.reply_text(mid, "Received, but saving the note failed \u2014 please resend or contact admin")
             for ikey in img_keys[:3]:
                 self._attach_image(rid, mid, ikey, who, ts_str)
         except Exception as e:
             log.warning("record reply %s failed: %s", rid, e)
+            self.api.reply_text(mid, "Received, but saving failed \u2014 please resend or contact admin")
 
     def _patch_card_shots(self, rid, case_no, img_keys):
         """Insert a 📷 banner + thumbnails into the case card. Best effort."""
