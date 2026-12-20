@@ -599,8 +599,27 @@ class NHTBot:
         self._name_cache = {}                    # open_id -> display name
         self._user_cases = {}                    # open_id -> {rid: last_touch_ts}
         self._attach_pref = {}                   # open_id -> (rid, ts) from 📎 button
+        # v34.14.16: latency caches. Replies and card clicks previously did
+        # up to ~8 SEQUENTIAL Feishu API calls before any user feedback
+        # (search -> record GET -> contact -> note GET+PUT -> reaction),
+        # 300-800ms each from Render -> multi-second DONE reactions and
+        # card-callback "server timeout" toasts.
+        self._mid_cache = {}                     # card message_id -> record_id
+        self._mid_cache_order = deque(maxlen=1000)
+        self._fields_cache = {}                  # record_id -> (fields, ts)
+        self._note_locks = {}                    # record_id -> Lock (note append serialization)
+        self._last_event_ts = 0.0                # last WS event (health probe)
         self.mem_guard = mem_guard or (lambda: True)
         self._stop = threading.Event()
+        # drop the fields cache on ANY write through the api handle so the
+        # conflict check in on_card_action never acts on stale data we wrote
+        _orig_update = self.api.update_record
+        def _update_drop_cache(_rid, _flds):
+            _r = _orig_update(_rid, _flds)
+            with self._pending_lock:
+                self._fields_cache.pop(_rid, None)
+            return _r
+        self.api.update_record = _update_drop_cache
 
     # ---- memory-bounded dedupe ----
     def _mark_seen(self, mid):
@@ -611,6 +630,40 @@ class NHTBot:
         self._seen_msgs.append(mid)
         self._seen_set.add(mid)
         return True
+
+    # ---- v34.14.16 latency caches -------------------------------------------
+    _FIELDS_CACHE_TTL = 30   # seconds; writes drop the entry immediately
+
+    def _mid_cache_put(self, mid, rid):
+        if not mid or not rid:
+            return
+        with self._pending_lock:
+            if mid not in self._mid_cache:
+                if len(self._mid_cache_order) == self._mid_cache_order.maxlen:
+                    self._mid_cache.pop(self._mid_cache_order[0], None)
+                self._mid_cache_order.append(mid)
+            self._mid_cache[mid] = rid
+
+    def _get_record_fields_fast(self, rid):
+        """Cache-first record read for the card-callback sync path. A card
+        click previously waited on a live Base GET before the toast/card
+        response could go out; with the poller-seeded cache the response is
+        usually instant. Entries expire after TTL and are dropped on any
+        write (see __init__), so the conflict check stays honest."""
+        now = time.time()
+        with self._pending_lock:
+            ent = self._fields_cache.get(rid)
+            if ent and (now - ent[1]) < self._FIELDS_CACHE_TTL:
+                return ent[0]
+        fields = self._get_record_fields(rid)
+        if fields is not None:
+            with self._pending_lock:
+                if len(self._fields_cache) > 200:
+                    oldest = min(self._fields_cache,
+                                 key=lambda k: self._fields_cache[k][1])
+                    self._fields_cache.pop(oldest, None)
+                self._fields_cache[rid] = (fields, now)
+        return fields
 
     # ---- 1. poller ---------------------------------------------------------
     def poll_once(self):
@@ -648,6 +701,11 @@ class NHTBot:
                     FN_CARD_MSG: mid,
                     FN_SENT_AT: int(time.time() * 1000),
                 })
+                # v34.14.16: seed the latency caches -- a reply to this card
+                # and the first click on it are then instant (no Base read).
+                self._mid_cache_put(mid, rid)
+                with self._pending_lock:
+                    self._fields_cache[rid] = (fields, time.time())
                 sent += 1
                 for oid in open_ids:
                     self._touch_case(oid, rid)
@@ -677,7 +735,8 @@ class NHTBot:
             try:
                 with open(HEARTBEAT_PATH, "w") as _hb:
                     json.dump({"ts": time.time(), "pid": os.getpid(),
-                               "polls": _polls}, _hb)
+                               "polls": _polls,
+                               "last_event_ts": self._last_event_ts}, _hb)
             except Exception:
                 pass
             self._stop.wait(POLL_SECONDS)
@@ -724,7 +783,8 @@ class NHTBot:
             self._inflight.add(rid)
 
         self._touch_case(operator, rid)
-        fields = self._get_record_fields(rid)  # the ONLY sync API call
+        self._last_event_ts = time.time()
+        fields = self._get_record_fields_fast(rid)  # cache-first (v34.14.16): the ONLY sync read, usually a hit
         if fields is None:
             self._done_inflight(rid)
             return self._resp("Failed to read the case, please retry", "error", None)
@@ -872,13 +932,27 @@ class NHTBot:
         self._name_cache[open_id] = name
         return name
 
+    def _note_lock(self, rid):
+        # v34.14.16: reply processing moved to background threads, so two
+        # replies to the SAME case can append notes concurrently -- the
+        # read-modify-write below would lose one line. Serialize per rid.
+        with self._pending_lock:
+            lk = self._note_locks.get(rid)
+            if lk is None:
+                lk = threading.Lock()
+                if len(self._note_locks) > 1000:
+                    self._note_locks.pop(next(iter(self._note_locks)))
+                self._note_locks[rid] = lk
+            return lk
+
     def _append_note(self, rid, line):
-        cur = self._get_field(rid, FN_NOTE)
-        cur = cur if isinstance(cur, str) else ""
-        new = (cur + "\n" + line).strip() if cur else line
-        if len(new) > 9000:
-            new = new[-9000:]
-        self.api.update_record(rid, {FN_NOTE: new})
+        with self._note_lock(rid):
+            cur = self._get_field(rid, FN_NOTE)
+            cur = cur if isinstance(cur, str) else ""
+            new = (cur + "\n" + line).strip() if cur else line
+            if len(new) > 9000:
+                new = new[-9000:]
+            self.api.update_record(rid, {FN_NOTE: new})
 
     def _reload_card(self, rid):
         d = self.api.call("GET", "/bitable/v1/apps/%s/tables/%s/records/%s" % (BASE_TOKEN, TABLE_ID, rid))
@@ -921,30 +995,27 @@ class NHTBot:
                     self.api.reply_text(mid, "You have several open cases \U0001f647 please **reply to the right case card** so I know which one this belongs to.")
                 return  # no tracked case -> stay silent
         log.info("message reply: type=%s rid=%s", getattr(msg, "message_type", ""), rid)
+        self._last_event_ts = time.time()
         mtype = getattr(msg, "message_type", "")
         content = getattr(msg, "content", "") or ""
         ts_str = time.strftime("%Y-%m-%d %H:%M", time.gmtime(time.time() + 8 * 3600)) + " (UTC+8)"
-        who = self._actor_name(getattr(sender.sender_id, "open_id", "") or "", rid)
 
+        # ---- parse first: collect (text, img_keys) for every type ----------
+        text, img_keys = "", []
         if mtype == "text":
             try:
                 text = (json.loads(content).get("text") or "").strip()
             except ValueError:
                 text = ""
-            if text:
-                self._append_note(rid, "[Reply] %s \u00b7 %s: %s" % (who, ts_str, text[:1000]))
-                if not self.api.add_reaction(mid):
-                    self.api.reply_text(mid, "Added to case \u2705")
         elif mtype == "image":
             try:
                 ikey = json.loads(content).get("image_key")
             except ValueError:
                 ikey = None
             if ikey:
-                self._attach_image(rid, mid, ikey, who, ts_str)
+                img_keys = [ikey]
         elif mtype == "post":
-            # rich text: collect text and image keys
-            text_parts, img_keys = [], []
+            text_parts = []
             try:
                 body = json.loads(content)
                 post = body.get("content") or body
@@ -959,13 +1030,34 @@ class NHTBot:
             except ValueError:
                 pass
             text = "".join(text_parts).strip()
+        else:
+            return
+        if not text and not img_keys:
+            return
+
+        # v34.14.16: DONE reaction FIRST -- before ANY Base write. This is the
+        # user's only feedback that the reply was captured; previously it came
+        # after up to ~8 sequential API calls (search/GET/PUT/upload), i.e.
+        # many seconds. The writes run in ONE background thread per message
+        # (keeps note+image ordering, avoids read-modify-write races).
+        if not self.api.add_reaction(mid):
+            self.api.reply_text(mid, "Added to case \u2705")
+        sender_open_id = getattr(sender.sender_id, "open_id", "") or ""
+        threading.Thread(target=self._record_reply_async,
+                         args=(rid, mid, text, img_keys, sender_open_id, ts_str),
+                         daemon=True).start()
+
+    def _record_reply_async(self, rid, mid, text, img_keys, sender_open_id, ts_str):
+        """Background half of on_message: name resolution + note + image
+        attach -- the slow Base writes the user no longer waits on."""
+        try:
+            who = self._actor_name(sender_open_id, rid)
             if text:
                 self._append_note(rid, "[Reply] %s \u00b7 %s: %s" % (who, ts_str, text[:1000]))
             for ikey in img_keys[:3]:
                 self._attach_image(rid, mid, ikey, who, ts_str)
-            if text or img_keys:
-                if not self.api.add_reaction(mid):
-                    self.api.reply_text(mid, "Added to case \u2705")
+        except Exception as e:
+            log.warning("record reply %s failed: %s", rid, e)
 
     def _patch_card_shots(self, rid, case_no, img_keys):
         """Insert a 📷 banner + thumbnails into the case card. Best effort."""
@@ -1078,10 +1170,9 @@ class NHTBot:
                 self._record_shots(rid, [im_key])
             except Exception as e:
                 log.warning("attach card patch %s failed: %s", rid, e)
-        if ok:
-            if not self.api.add_reaction(mid):
-                self.api.reply_text(mid, "Screenshot attached \u2705 (shown on the card)")
-        else:
+        # v34.14.16: no success reaction here -- on_message already reacted
+        # FIRST (before this background work started). Only failures speak.
+        if not ok:
             self.api.reply_text(mid, "Received, but saving failed \u2014 please contact admin")
 
     # ---- 4. evidence form submissions (screenshots never touch the chat) --
@@ -1224,12 +1315,22 @@ class NHTBot:
         # any one receiver's mid must still match the case. "contains" is a
         # substring match on the text field, so a single-ID field still
         # matches exactly as before (strictly more permissive, no regression).
+        # v34.14.16: cache-first -- replies to cards sent since boot skip the
+        # Base search entirely (it was the first of ~4 slow calls before the
+        # DONE reaction).
+        with self._pending_lock:
+            rid = self._mid_cache.get(message_id)
+        if rid:
+            return rid
         conds = [{"field_name": "Chinese card message ID", "operator": "contains", "value": [message_id]}]
         try:
             recs = self.api.search_records(conds, None, 1)
         except Exception:
             return None
-        return recs[0]["record_id"] if recs else None
+        if recs:
+            self._mid_cache_put(message_id, recs[0]["record_id"])
+            return recs[0]["record_id"]
+        return None
 
     # ---- lifecycle ----------------------------------------------------------
     def build_ws_client(self):

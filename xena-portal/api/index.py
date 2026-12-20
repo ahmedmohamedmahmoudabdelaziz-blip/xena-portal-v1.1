@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.14.15 nht-bot-sys-import 2026-12-20"
+XENA_BUILD = "v34.14.16 nht-bot-fast-ack 2026-12-20"
 PROMPT_VERSION = "v34.14.9"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -22690,14 +22690,27 @@ _NHT_BOT_MAX_AGE_S = int(os.environ.get("NHT_BOT_MAX_AGE_SECONDS", "1800"))
 _NHT_BOT_HEARTBEAT = os.environ.get("NHT_BOT_HEARTBEAT", "/tmp/nht_bot_heartbeat.json")
 
 
+_nht_rss_fail_log_ts = 0.0
+
+
 def _nht_bot_child_rss_mb(pid):
+    # v34.14.16: this read silently returned 0.0 in production (health showed
+    # bot_rss_mb 0.0 for a live 400s-old bot) -- log the failure reason
+    # throttled instead of swallowing it, so Render logs show WHY.
+    global _nht_rss_fail_log_ts
     try:
         with open("/proc/%d/status" % pid) as _f:
             for _ln in _f:
                 if _ln.startswith("VmRSS:"):
                     return round(int(_ln.split()[1]) / 1024.0, 1)
-    except Exception:
-        pass
+        if time.time() - _nht_rss_fail_log_ts > 300:
+            _nht_rss_fail_log_ts = time.time()
+            logger.warning("nht_bot_rss_no_vmrss", pid=pid)
+    except Exception as _e:
+        if time.time() - _nht_rss_fail_log_ts > 300:
+            _nht_rss_fail_log_ts = time.time()
+            logger.warning("nht_bot_rss_read_failed", pid=pid,
+                           error=str(_e)[:120])
     return 0.0
 
 
@@ -22832,8 +22845,15 @@ def _nht_bot_status():
     not just the process."""
     _p = _nht_bot_proc
     _hb_age = None
+    _evt_age = None
     try:
         _hb_age = round(time.time() - os.path.getmtime(_NHT_BOT_HEARTBEAT), 1)
+        # v34.14.16: also surface when the bot last saw a WS event (card
+        # click / reply) -- proves events FLOW, not just that the loop runs.
+        with open(_NHT_BOT_HEARTBEAT) as _f:
+            _ev = json.load(_f).get("last_event_ts") or 0
+        if _ev:
+            _evt_age = round(time.time() - _ev, 1)
     except Exception:
         pass
     return {
@@ -22844,6 +22864,7 @@ def _nht_bot_status():
         "bot_rss_mb": _nht_bot_rss_mb,
         "bot_age_s": (int(time.time() - _nht_bot_spawn_ts) if _nht_bot_spawn_ts else None),
         "heartbeat_age_s": _hb_age,
+        "last_event_age_s": _evt_age,
         "restarts": _nht_bot_restarts,
         "spawn_failures": _nht_bot_spawn_failures,
         "last_error": (_nht_bot_last_error or None),
