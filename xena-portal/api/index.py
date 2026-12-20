@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.14.20 nht-bot-rss-probe 2026-12-20"
+XENA_BUILD = "v34.14.21 nht-bot-loop-probe 2026-12-20"
 PROMPT_VERSION = "v34.14.9"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -22687,6 +22687,7 @@ _boot_start_lock = threading.Lock()
 _nht_bot_started = False
 _nht_bot_proc = None        # subprocess.Popen handle for the bot child
 _nht_bot_rss_mb = 0.0       # last sampled child RSS; _mem_used_mb subtracts it
+_nht_bot_samples = 0        # v34.14.21: supervisor loop iteration counter (probe)
 _nht_bot_spawn_ts = 0.0     # last spawn-attempt time (also = child birth time)
 _nht_bot_restarts = 0       # successful spawns since worker boot
 _nht_bot_spawn_failures = 0 # CONSECUTIVE failed spawn attempts (backoff input)
@@ -22808,7 +22809,7 @@ def _nht_bot_supervisor():
     The bot's logic is poll-based, so a restart loses nothing: the next poll
     picks up every waiting record, and a card click during the ~10s restart
     window just needs a retry. The WORKER never restarts for bot memory."""
-    global _nht_bot_rss_mb
+    global _nht_bot_rss_mb, _nht_bot_samples, _nht_bot_last_error
     _over_cap = 0
     # v34.14.18: on Render, never spawn the bot child DURING the boot
     # hydrate. The hydrate transiently peaks the worker's anon RSS past
@@ -22864,8 +22865,14 @@ def _nht_bot_supervisor():
                 logger.info("nht_bot_restarted_age", bot_pid=_p.pid,
                             age_s=int(time.time() - _nht_bot_spawn_ts))
                 _nht_bot_kill_respawn(_p)
-        except Exception:
-            pass
+            _nht_bot_samples += 1
+        except Exception as _loop_e:
+            # v34.14.21: never swallow loop errors silently. v34.14.20's
+            # probe proved the heartbeat file is GOOD (hb_rss_mb 234.6
+            # live) while bot_rss_mb stayed 0.0 -- so this loop either is
+            # not iterating or is raising here every cycle. Surface WHICH:
+            # "samples" counts iterations, last_error holds the exception.
+            _nht_bot_last_error = "loop: %s" % str(_loop_e)[:150]
 
 
 def _ensure_nht_bot_started():
@@ -22889,6 +22896,7 @@ def _nht_bot_status():
     up?' from outside, without Render log access. heartbeat_age_s comes from
     the bot's own per-poll heartbeat file -- it proves the bot LOOP is alive,
     not just the process."""
+    global _nht_bot_rss_mb
     _p = _nht_bot_proc
     _hb_age = None
     _evt_age = None
@@ -22908,6 +22916,13 @@ def _nht_bot_status():
         # broken" (a value >0 here).
         _hb_rss = _hbd.get("rss_mb")
         _hb_peak = _hbd.get("rss_peak_mb")
+        # v34.14.21: health-time refresh of the sampled global. The request
+        # thread reads this file fine (the v34.14.20 probe proved it), so
+        # keep bot_rss_mb correct even while the supervisor loop's own
+        # sampling is under investigation.
+        _fresh = _hbd.get("rss_mb") or _hbd.get("rss_peak_mb")
+        if _fresh and _hb_age is not None and _hb_age < 150:
+            _nht_bot_rss_mb = round(float(_fresh), 1)
         if _ev:
             _evt_age = round(time.time() - _ev, 1)
     except Exception:
@@ -22920,6 +22935,7 @@ def _nht_bot_status():
         "bot_rss_mb": _nht_bot_rss_mb,
         "hb_rss_mb": _hb_rss,
         "hb_rss_peak_mb": _hb_peak,
+        "samples": _nht_bot_samples,
         "bot_age_s": (int(time.time() - _nht_bot_spawn_ts) if _nht_bot_spawn_ts else None),
         "heartbeat_age_s": _hb_age,
         "last_event_age_s": _evt_age,
