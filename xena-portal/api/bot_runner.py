@@ -20,7 +20,14 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from nht_reply_bot import start_bot  # noqa: E402
 
-start_bot()  # idempotent; no-ops with a warning when the NHT env is absent
+_bot = start_bot()  # idempotent; None when the NHT env is absent
+
+if _bot is None:
+    # v34.14.13: exit LOUDLY instead of idling invisibly -- the parent's
+    # supervisor logs nht_bot_died and surfaces the failure in /api/health
+    # (nht.last_error), instead of a live-but-useless process.
+    sys.stderr.write("bot_runner: NHT env missing, exiting\n")
+    raise SystemExit(3)
 
 while True:
     time.sleep(3600)

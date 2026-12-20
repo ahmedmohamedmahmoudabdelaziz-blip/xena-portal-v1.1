@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.14.11 nht-bot-sandbox 2026-12-20"
+XENA_BUILD = "v34.14.13 nht-bot-watchdog 2026-12-20"
 PROMPT_VERSION = "v34.14.9"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -12994,6 +12994,7 @@ def health():
         "record_batch_has_mtime": record_batch_has_mtime,
         "mock_mode_active": MOCK_MODE,
         "memory": _memory_stats(),  # v34.11.8: RSS + peak + cgroup, so the next restart self-diagnoses
+        "nht": _nht_bot_status(),  # v34.14.13: bot child liveness + heartbeat, no Render logs needed
     })
 
 # ============================================================================
@@ -22672,7 +22673,21 @@ _boot_start_lock = threading.Lock()
 _nht_bot_started = False
 _nht_bot_proc = None        # subprocess.Popen handle for the bot child
 _nht_bot_rss_mb = 0.0       # last sampled child RSS; _mem_used_mb subtracts it
-_NHT_BOT_MAX_MB = float(os.environ.get("NHT_BOT_MAX_MB", "140"))
+_nht_bot_spawn_ts = 0.0     # last spawn-attempt time (also = child birth time)
+_nht_bot_restarts = 0       # successful spawns since worker boot
+_nht_bot_spawn_failures = 0 # CONSECUTIVE failed spawn attempts (backoff input)
+_nht_bot_last_error = ""    # last spawn error, surfaced in /api/health
+_NHT_BOT_MAX_MB = float(os.environ.get("NHT_BOT_MAX_MB", "220"))
+# v34.14.13: kill-for-memory only after this many CONSECUTIVE over-cap 30s
+# samples (default 3 = 90s) -- a transient spike (image download etc.) never
+# restarts the bot. v34.14.11 killed on ONE sample at 140MB, which could
+# flap the bot exactly when it was busiest.
+_NHT_BOT_KILL_SAMPLES = int(os.environ.get("NHT_BOT_KILL_SAMPLES", "3"))
+# v34.14.13: self-heal -- restart a bot older than this even when healthy.
+# The bot is stateless (60s poller + WS events), so a restart loses nothing
+# and guarantees a silently-stuck WebSocket reconnects. 0 disables.
+_NHT_BOT_MAX_AGE_S = int(os.environ.get("NHT_BOT_MAX_AGE_SECONDS", "1800"))
+_NHT_BOT_HEARTBEAT = os.environ.get("NHT_BOT_HEARTBEAT", "/tmp/nht_bot_heartbeat.json")
 
 
 def _nht_bot_child_rss_mb(pid):
@@ -22691,8 +22706,11 @@ def _nht_spawn_bot():
     in-process. PR_SET_PDEATHSIG(SIGKILL) ties the child to this worker's
     life: when the recycler os._exit(0)s the worker, the bot dies with it
     and the respawned worker spawns a fresh one -- no orphaned duplicate
-    bots, no double cards."""
-    global _nht_bot_proc
+    bots, no double cards. v34.14.13: if the preexec_fn path itself fails
+    (fork+preexec from a multithreaded gthread worker can raise), retry
+    WITHOUT it -- a plain child reaped by the supervisor beats no bot."""
+    global _nht_bot_proc, _nht_bot_spawn_ts, _nht_bot_restarts
+    global _nht_bot_spawn_failures, _nht_bot_last_error
     import subprocess
     _runner = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot_runner.py")
 
@@ -22703,46 +22721,96 @@ def _nht_spawn_bot():
         except Exception:
             pass
 
+    _nht_bot_spawn_ts = time.time()
     try:
         _nht_bot_proc = subprocess.Popen([sys.executable, _runner], preexec_fn=_deathsig)
-        logger.info("nht_bot_spawned", pid=os.getpid(), bot_pid=_nht_bot_proc.pid)
     except Exception as _e:
-        logger.warning("nht_bot_spawn_failed", error=str(_e)[:150])
-        _nht_bot_proc = None
+        logger.warning("nht_bot_spawn_preexec_failed", error=str(_e)[:150])
+        try:
+            _nht_bot_proc = subprocess.Popen([sys.executable, _runner])
+        except Exception as _e2:
+            _nht_bot_proc = None
+            _nht_bot_spawn_failures += 1
+            _nht_bot_last_error = str(_e2)[:150]
+            logger.warning("nht_bot_spawn_failed", error=_nht_bot_last_error,
+                           failures=_nht_bot_spawn_failures)
+            return
+    _nht_bot_restarts += 1
+    _nht_bot_spawn_failures = 0
+    _nht_bot_last_error = ""
+    logger.info("nht_bot_spawned", pid=os.getpid(), bot_pid=_nht_bot_proc.pid)
+
+
+def _nht_bot_kill_respawn(_p):
+    try:
+        _p.kill()
+    except Exception:
+        pass
+    try:
+        _p.wait(timeout=10)
+    except Exception:
+        pass
+    _nht_spawn_bot()
 
 
 def _nht_bot_supervisor():
-    """Every 30s: sample the bot child's RSS (exposed to _mem_used_mb and
-    mem_sample); respawn it if it died, or kill+respawn it when it crosses
-    NHT_BOT_MAX_MB. The bot's logic is poll-based, so a restart loses
-    nothing: the next poll picks up every waiting record, and a card
-    click during the ~10s restart window just needs a retry. The WORKER
-    never restarts for bot memory again."""
+    """v34.14.13: this long-lived daemon thread does ALL spawning itself --
+    the pdeathsig parent is therefore THIS thread, never a recycled gthread
+    request thread (in v34.14.11 the first spawn ran inside whatever request
+    thread booted the machinery, so a thread-pool recycle could SIGKILL the
+    bot under a perfectly healthy worker). Every 30s:
+      - spawn if none / previous attempt failed (exponential backoff, cap 10m);
+      - respawn if the child died;
+      - kill+respawn after _NHT_BOT_KILL_SAMPLES consecutive over-cap samples;
+      - kill+respawn when the child outlives _NHT_BOT_MAX_AGE_S (self-heal).
+    The bot's logic is poll-based, so a restart loses nothing: the next poll
+    picks up every waiting record, and a card click during the ~10s restart
+    window just needs a retry. The WORKER never restarts for bot memory."""
     global _nht_bot_rss_mb
+    _over_cap = 0
+    _nht_spawn_bot()
     while True:
         try:
             time.sleep(30)
             _p = _nht_bot_proc
             if _p is None:
+                if _nht_bot_spawn_failures:
+                    _wait = min(30 * (2 ** _nht_bot_spawn_failures), 600)
+                    if (time.time() - _nht_bot_spawn_ts) < _wait:
+                        continue
+                _nht_spawn_bot()
                 continue
             if _p.poll() is not None:
-                logger.warning("nht_bot_died", code=_p.returncode)
+                _lived = time.time() - _nht_bot_spawn_ts
+                logger.warning("nht_bot_died", code=_p.returncode,
+                               lived_s=int(_lived))
+                _nht_bot_proc = None
+                if _lived < 20:
+                    # crash-loop: treat like a spawn failure so the
+                    # exponential-backoff path (None-branch above) applies
+                    _nht_bot_spawn_failures += 1
+                    _nht_bot_last_error = "exit %s after %ds" % (
+                        _p.returncode, int(_lived))
+                    continue
                 _nht_spawn_bot()
                 continue
             _rss = _nht_bot_child_rss_mb(_p.pid)
             _nht_bot_rss_mb = _rss
             if _rss > _NHT_BOT_MAX_MB:
+                _over_cap += 1
+            else:
+                _over_cap = 0
+            if _over_cap >= _NHT_BOT_KILL_SAMPLES:
                 logger.warning("nht_bot_restarted_memory", bot_pid=_p.pid,
-                               bot_rss_mb=_rss, max_mb=_NHT_BOT_MAX_MB)
-                try:
-                    _p.kill()
-                except Exception:
-                    pass
-                try:
-                    _p.wait(timeout=10)
-                except Exception:
-                    pass
-                _nht_spawn_bot()
+                               bot_rss_mb=_rss, max_mb=_NHT_BOT_MAX_MB,
+                               samples=_over_cap)
+                _over_cap = 0
+                _nht_bot_kill_respawn(_p)
+            elif _NHT_BOT_MAX_AGE_S > 0 and \
+                    (time.time() - _nht_bot_spawn_ts) > _NHT_BOT_MAX_AGE_S:
+                logger.info("nht_bot_restarted_age", bot_pid=_p.pid,
+                            age_s=int(time.time() - _nht_bot_spawn_ts))
+                _nht_bot_kill_respawn(_p)
         except Exception:
             pass
 
@@ -22757,11 +22825,37 @@ def _ensure_nht_bot_started():
     if not (os.environ.get("NHT_FEISHU_APP_ID") and os.environ.get("NHT_FEISHU_APP_SECRET")):
         logger.info("nht_bot_skipped_no_env", pid=os.getpid())
         return
-    _nht_spawn_bot()
     try:
         threading.Thread(target=_nht_bot_supervisor, daemon=True).start()
     except Exception as _e:
         logger.warning("nht_bot_supervisor_failed", error=str(_e)[:150])
+
+
+def _nht_bot_status():
+    """Snapshot for /api/health + mem_sample: answers 'is the bot actually
+    up?' from outside, without Render log access. heartbeat_age_s comes from
+    the bot's own per-poll heartbeat file -- it proves the bot LOOP is alive,
+    not just the process."""
+    _p = _nht_bot_proc
+    _hb_age = None
+    try:
+        _hb_age = round(time.time() - os.path.getmtime(_NHT_BOT_HEARTBEAT), 1)
+    except Exception:
+        pass
+    return {
+        "env_present": bool(os.environ.get("NHT_FEISHU_APP_ID")
+                            and os.environ.get("NHT_FEISHU_APP_SECRET")),
+        "bot_pid": (_p.pid if _p else None),
+        "bot_alive": bool(_p and _p.poll() is None),
+        "bot_rss_mb": _nht_bot_rss_mb,
+        "bot_age_s": (int(time.time() - _nht_bot_spawn_ts) if _nht_bot_spawn_ts else None),
+        "heartbeat_age_s": _hb_age,
+        "restarts": _nht_bot_restarts,
+        "spawn_failures": _nht_bot_spawn_failures,
+        "last_error": (_nht_bot_last_error or None),
+        "max_mb": _NHT_BOT_MAX_MB,
+        "max_age_s": _NHT_BOT_MAX_AGE_S,
+    }
 
 
 # v34.14.10: always-on memory telemetry. One log line every MEM_SAMPLE_SECONDS

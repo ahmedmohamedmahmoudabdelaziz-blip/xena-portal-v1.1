@@ -59,6 +59,9 @@ BASE_TOKEN = os.environ.get("NHT_BASE_TOKEN", "LSVdb58RkahnaTsvO4BcMPfDn1e")
 TABLE_ID = os.environ.get("NHT_TABLE_ID", "tblM3zzUdFOYtlaV")
 POLL_SECONDS = int(os.environ.get("NHT_POLL_SECONDS", "60"))
 POLL_BATCH = int(os.environ.get("NHT_POLL_BATCH", "10"))
+# v34.14.13: the poller touches this file once per cycle; the portal worker
+# reads it into /api/health as nht.heartbeat_age_s (bot-loop liveness).
+HEARTBEAT_PATH = os.environ.get("NHT_BOT_HEARTBEAT", "/tmp/nht_bot_heartbeat.json")
 EVID_TABLE_ID = os.environ.get("NHT_EVID_TABLE_ID", "tblRm7HgqO6BZMEi")  # NHT Evidence Uploads
 FORM_SHARE_URL = os.environ.get(
     "NHT_FORM_SHARE_URL",
@@ -656,6 +659,7 @@ class NHTBot:
 
     def poller_loop(self):
         log.info("poller started (%ds interval)", POLL_SECONDS)
+        _polls = 0
         while not self._stop.is_set():
             try:
                 self.poll_once()
@@ -665,6 +669,17 @@ class NHTBot:
                 self.poll_evidence()
             except Exception as e:
                 log.warning("evidence cycle error: %s", e)
+            # v34.14.13: heartbeat file the portal worker reads into
+            # /api/health -- proves the bot LOOP is alive, not just the
+            # process (a stuck/crashed WS or poller is then visible from
+            # outside without Render log access).
+            _polls += 1
+            try:
+                with open(HEARTBEAT_PATH, "w") as _hb:
+                    json.dump({"ts": time.time(), "pid": os.getpid(),
+                               "polls": _polls}, _hb)
+            except Exception:
+                pass
             self._stop.wait(POLL_SECONDS)
 
     # ---- 2. card callback --------------------------------------------------
