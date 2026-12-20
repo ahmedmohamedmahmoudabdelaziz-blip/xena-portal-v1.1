@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.14.24 chat-scan-diet 2026-12-21"
+XENA_BUILD = "v34.14.25 chat-create-fallback 2026-12-21"
 PROMPT_VERSION = "v34.14.9"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -22334,7 +22334,21 @@ def aily_chat():
         # needs aily:agent_chat:read; if Feishu denies it we cache that fact
         # for 10 min and fall back to stream mode (60s cap applies there).
         try:
-            acid, session_id = _aily_chat_create(tat, message, session_id)
+            try:
+                acid, session_id = _aily_chat_create(tat, message, session_id)
+            except PermissionError:
+                raise
+            except Exception as e1:
+                # v34.14.25: Feishu intermittently rejects chat create with
+                # 99992402 "field validation failed" (live 2026-12-20: async
+                # create refused twice while stream mode succeeded in the same
+                # minute; a stale session_id surviving Redis TTL in the
+                # widget's localStorage is the prime suspect). Retry ONCE with
+                # a fresh session before any heavier fallback.
+                logger.warn("aily_chat_create_retry_fresh_session",
+                            error=str(e1)[:200], msg_len=len(message),
+                            had_session=bool(session_id))
+                acid, session_id = _aily_chat_create(tat, message, "")
             reply = _aily_chat_await(tat, acid, 30)   # v34.1.29: 40s -> 30s -- shorter server wait, the widget polls the rest (frees Active CPU) -- too close to Vercel's 60s kill; 40s leaves headroom, longer runs hand off to the widget's 202 poll
             if reply is None:
                 _chat_own_acid(email, acid)   # v34.1.28: bind the pending chat to its owner
@@ -22352,7 +22366,24 @@ def aily_chat():
             reply = ""
         except Exception as e:
             logger.warn("aily_chat_poll_mode_failed", error=str(e)[:200])
-            return jsonify({"error": "The assistant is busy right now -- try again in a moment."}), 502
+            if not acid:
+                # v34.14.25: chat create failed on BOTH the original and the
+                # fresh-session attempt -- last lane is stream mode (a
+                # different Feishu code path, observed answering live while
+                # async create was rejected in the same minute). Only when no
+                # chat was created; an await-leg failure leaves a live chat
+                # running server-side and re-sending would double-spend the
+                # run.
+                try:
+                    reply, session_id, acid = _aily_chat_stream(tat, message, "")
+                    _chat_own_acid(email, acid)
+                    via = "stream"
+                except Exception as e2:
+                    logger.warn("aily_chat_stream_fallback_failed",
+                                error=str(e2)[:200])
+                    return jsonify({"error": "The assistant is busy right now -- try again in a moment."}), 502
+            else:
+                return jsonify({"error": "The assistant is busy right now -- try again in a moment."}), 502
     if no_read_scope:
         via = "stream"
         try:
