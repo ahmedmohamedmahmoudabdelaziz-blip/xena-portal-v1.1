@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.14.23 nht-bot-lark-lite 2026-12-21"
+XENA_BUILD = "v34.14.24 chat-scan-diet 2026-12-21"
 PROMPT_VERSION = "v34.14.9"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -21402,6 +21402,8 @@ def _acm_hunting_tool_LEGACY_UNUSED(tat, text):
     m = re.search(r"\b([A-Za-z][a-z]{2,})\b", str(text or ""))
     return "\n".join(lines)
 
+_CHAT_SCAN_TL = threading.local()
+
 def _search_requests_all(tat, conditions, page_size=500):
     """Like _search_requests but paginates to the full result set (read-only).
     v34.8.0: page_token MUST ride as a URL query parameter -- Feishu silently
@@ -21413,14 +21415,48 @@ def _search_requests_all(tat, conditions, page_size=500):
                 "?automatic_fields=true&page_size=%d" % (BASE_ID, REQUESTS_TABLE_ID, page_size))
     filt = conditions[0] if len(conditions) == 1 else {"conjunction": "and", "conditions": conditions}
     out, seen, token, guard = [], set(), None, 0
+    # v34.14.24 (Ahmed's 2026-12-20 restart test: asking the AI "zohaib acm
+    # hunting in November" killed the instance with NO log line = a sudden
+    # OOM): this scan pulls a WHOLE MONTH of tickets (thousands of rows, up to
+    # 40 pages x 500) with EVERY column -- including the fat lookup/formula
+    # blobs (BD Nickname2 alone is ~35% of a row) and attachment cells that no
+    # chat tool ever reads -- and keeps them all as Python dicts: ~170MB+ on top
+    # of the worker. Project the heavy, unused columns out (same rows, same
+    # filter), and refuse to start the scan when the container has no headroom.
+    projection = None
+    try:
+        _sch = get_table_schema(REQUESTS_TABLE_ID, tat, BASE_ID)
+        if _sch:
+            _drop = set(PULL_SEARCH_DROP_FIELDS) | set(TICKET_ATTACHMENT_FIELDS)
+            projection = sorted(f for f in _sch if f not in _drop)
+    except Exception:
+        projection = None
+    try:
+        _m = _memory_stats()
+        _lim = _m.get("cgroup_limit_mb") or 0.0
+        if _lim and (_lim - _mem_used_mb(_m)) < 150.0:
+            logger.warn("chat_scan_refused_low_headroom", used_mb=_mem_used_mb(_m), limit_mb=_lim)
+            _CHAT_SCAN_TL.refused = True
+            return None
+    except Exception:
+        pass
     try:
         while guard < 40:
             guard += 1
             url = base_url + (("&page_token=" + token) if token else "")
             body = {"filter": filt}
+            if projection:
+                body["field_names"] = projection
             r = feishu_session.post(url, headers={"Authorization": "Bearer %s" % tat,
                     "Content-Type": "application/json"}, json=body, timeout=15)
             data = r.json()
+            if projection and (r.status_code != 200 or data.get("code") != 0) and guard == 1:
+                # a projected column was rejected (stale schema) -> old full fetch
+                projection = None
+                body.pop("field_names", None)
+                r = feishu_session.post(url, headers={"Authorization": "Bearer %s" % tat,
+                        "Content-Type": "application/json"}, json=body, timeout=15)
+                data = r.json()
             if r.status_code != 200 or data.get("code") != 0:
                 return None
             d = data.get("data") or {}
@@ -22218,6 +22254,7 @@ def aily_chat():
         try: _tat2 = _aily_tenant_token()
         except Exception: _tat2 = None
         if _tat2:
+            _CHAT_SCAN_TL.refused = False
             try:
                 # v34.14.9: history lets the tool resolve date corrections.
                 _sid0 = str(body.get("session_id") or "")
@@ -22232,6 +22269,18 @@ def aily_chat():
                                                 scope=(ai_scope or None), hist=_hist0)
             except Exception:
                 _tool_reply = None
+            finally:
+                # v34.14.24: hand the scan's big row lists back to the OS now,
+                # not whenever the allocator gets around to it.
+                try:
+                    import gc as _gc2, ctypes as _ct2
+                    _gc2.collect()
+                    _ct2.CDLL("libc.so.6").malloc_trim(0)
+                except Exception:
+                    pass
+            if getattr(_CHAT_SCAN_TL, "refused", False):
+                _CHAT_SCAN_TL.refused = False
+                return jsonify({"error": "The server is busy right now -- please ask again in a minute."}), 503
             if _tool_reply:
                 _chat_log_request(email, route.get("intent"), "tool",
                                   (time.time()-_t0)*1000,
