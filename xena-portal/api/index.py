@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.14.17 nht-note-fail-notice 2026-12-20"
+XENA_BUILD = "v34.14.18 render-oom-stagger 2026-12-20"
 PROMPT_VERSION = "v34.14.9"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -3530,6 +3530,20 @@ _RENDER_SIGNAL_KEYS = (
 )
 RUNNING_ON_RENDER = any(os.environ.get(_k) for _k in _RENDER_SIGNAL_KEYS) or \
     "onrender.com" in (os.environ.get("SELF_BASE_URL", "") or "").lower()
+
+# Cap glibc malloc arenas on Render (512MB cgroup): a gthread worker grows
+# one arena per thread and freed memory tends to stay inside each arena, so
+# RSS climbs with thread count and never returns to the OS. Limiting to 2
+# arenas forces cross-thread reuse + far more aggressive free(). Runs at
+# import time so it applies to every later allocation, incl. the boot
+# hydrate peak. M_ARENA_MAX = -8. No-op off glibc.
+if RUNNING_ON_RENDER:
+    try:
+        import ctypes as _arena_ct
+        _arena_ct.CDLL("libc.so.6").mallopt(-8, 2)
+        logger.info("malloc_arena_max_set", value=2)
+    except Exception as _arena_e:
+        logger.warning("malloc_arena_max_failed", error=str(_arena_e)[:120])
 
 _strip_env = os.environ.get("REQUESTS_SNAPSHOT_STRIP", "").strip().lower()
 if _strip_env in ("1", "true", "yes", "on"):
@@ -22694,10 +22708,26 @@ _nht_rss_fail_log_ts = 0.0
 
 
 def _nht_bot_child_rss_mb(pid):
+    # v34.14.18: Render's sandbox lets this process read /proc/self but NOT
+    # /proc/<child>, so the direct read below permanently returned 0.0 live
+    # (health: bot_rss_mb 0.0 for a live bot) and the 220MB cap could never
+    # fire. The bot now reports its OWN VmRSS in the heartbeat file every
+    # poll cycle -- prefer that. Fresh = written within 150s (a stale
+    # heartbeat means a stuck bot whose RSS we can't trust anyway).
+    # Falls back to the direct /proc read (works outside Render's sandbox).
+    global _nht_rss_fail_log_ts
+    try:
+        with open(_NHT_BOT_HEARTBEAT) as _f:
+            _hb = json.load(_f)
+        _hb_rss = _hb.get("rss_mb")
+        if (_hb_rss is not None
+                and time.time() - float(_hb.get("ts") or 0) < 150):
+            return round(float(_hb_rss), 1)
+    except Exception:
+        pass
     # v34.14.16: this read silently returned 0.0 in production (health showed
     # bot_rss_mb 0.0 for a live 400s-old bot) -- log the failure reason
     # throttled instead of swallowing it, so Render logs show WHY.
-    global _nht_rss_fail_log_ts
     try:
         with open("/proc/%d/status" % pid) as _f:
             for _ln in _f:
@@ -22775,6 +22805,17 @@ def _nht_bot_supervisor():
     window just needs a retry. The WORKER never restarts for bot memory."""
     global _nht_bot_rss_mb
     _over_cap = 0
+    # v34.14.18: on Render, never spawn the bot child DURING the boot
+    # hydrate. The hydrate transiently peaks the worker's anon RSS past
+    # ~300MB while parsing the ~27MB snapshot (23k records); a ~100MB bot
+    # child spawning at the same moment (plus page cache) crosses the 512MB
+    # cgroup limit -> OOM kill -> reboot -> same overlap -> flap loop (live:
+    # "Instance failed: Ran out of memory" every minute, 05:03-05:05). The
+    # bot's first poll is 60s anyway, so waiting costs nothing. Bounded at
+    # 240s so a stuck hydrate can never wedge the bot forever.
+    if RUNNING_ON_RENDER and not _HYDRATE_DONE.is_set():
+        logger.info("nht_bot_spawn_deferred", reason="boot_hydrate")
+        _HYDRATE_DONE.wait(timeout=240)
     _nht_spawn_bot()
     while True:
         try:

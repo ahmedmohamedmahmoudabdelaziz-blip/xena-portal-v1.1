@@ -28,6 +28,10 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 try:
     import ctypes
     ctypes.CDLL("libc.so.6").prctl(1, 9)  # PR_SET_PDEATHSIG, SIGKILL
+    # v34.14.18: same arena cap as the worker (M_ARENA_MAX = -8, value 2) --
+    # the bot is a second long-lived glibc process inside the SAME 512MB
+    # cgroup, so its arenas must return freed memory too. No-op off glibc.
+    ctypes.CDLL("libc.so.6").mallopt(-8, 2)
 except Exception:
     pass
 

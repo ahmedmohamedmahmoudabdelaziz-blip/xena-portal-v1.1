@@ -733,9 +733,22 @@ class NHTBot:
             # outside without Render log access).
             _polls += 1
             try:
+                # v34.14.18: report our OWN RSS. Render's sandbox blocks the
+                # parent from reading /proc/<child>, so without this the
+                # supervisor's 220MB cap was blind (bot_rss_mb always 0.0).
+                _rss_mb = 0.0
+                try:
+                    with open("/proc/self/status") as _pf:
+                        for _ln in _pf:
+                            if _ln.startswith("VmRSS:"):
+                                _rss_mb = round(int(_ln.split()[1]) / 1024.0, 1)
+                                break
+                except Exception:
+                    pass
                 with open(HEARTBEAT_PATH, "w") as _hb:
                     json.dump({"ts": time.time(), "pid": os.getpid(),
                                "polls": _polls,
+                               "rss_mb": _rss_mb,
                                "last_event_ts": self._last_event_ts}, _hb)
             except Exception:
                 pass
