@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.14.18 render-oom-stagger 2026-12-20"
+XENA_BUILD = "v34.14.19 nht-bot-rss-getrusage 2026-12-20"
 PROMPT_VERSION = "v34.14.9"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -22719,7 +22719,12 @@ def _nht_bot_child_rss_mb(pid):
     try:
         with open(_NHT_BOT_HEARTBEAT) as _f:
             _hb = json.load(_f)
-        _hb_rss = _hb.get("rss_mb")
+        # v34.14.19: live, the child's /proc read still yielded rss_mb 0.0,
+        # so the cap stayed blind. The bot now also reports rss_peak_mb
+        # (getrusage ru_maxrss -- a bare syscall, no /proc; proven on Render
+        # by the worker's own peak_rss_mb). Prefer current RSS, fall back to
+        # the peak (peak >= current, conservative for a kill-cap).
+        _hb_rss = _hb.get("rss_mb") or _hb.get("rss_peak_mb")
         if (_hb_rss is not None
                 and time.time() - float(_hb.get("ts") or 0) < 150):
             return round(float(_hb_rss), 1)

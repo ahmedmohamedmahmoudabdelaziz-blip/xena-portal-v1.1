@@ -745,10 +745,23 @@ class NHTBot:
                                 break
                 except Exception:
                     pass
+                # v34.14.19: live, rss_mb STILL read 0.0 -- so also report
+                # ru_maxrss. getrusage is a bare syscall (no /proc at all),
+                # proven on Render by the worker's own peak_rss_mb. The
+                # supervisor prefers current RSS and falls back to this peak
+                # (conservative for a kill-cap; a bot restart loses nothing).
+                _rss_peak_mb = 0.0
+                try:
+                    import resource as _res
+                    _rss_peak_mb = round(
+                        _res.getrusage(_res.RUSAGE_SELF).ru_maxrss / 1024.0, 1)
+                except Exception:
+                    pass
                 with open(HEARTBEAT_PATH, "w") as _hb:
                     json.dump({"ts": time.time(), "pid": os.getpid(),
                                "polls": _polls,
                                "rss_mb": _rss_mb,
+                               "rss_peak_mb": _rss_peak_mb,
                                "last_event_ts": self._last_event_ts}, _hb)
             except Exception:
                 pass
