@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.14.21 nht-bot-loop-probe 2026-12-20"
+XENA_BUILD = "v34.14.22 nht-bot-supervisor-globals 2026-12-20"
 PROMPT_VERSION = "v34.14.9"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -22692,7 +22692,13 @@ _nht_bot_spawn_ts = 0.0     # last spawn-attempt time (also = child birth time)
 _nht_bot_restarts = 0       # successful spawns since worker boot
 _nht_bot_spawn_failures = 0 # CONSECUTIVE failed spawn attempts (backoff input)
 _nht_bot_last_error = ""    # last spawn error, surfaced in /api/health
-_NHT_BOT_MAX_MB = float(os.environ.get("NHT_BOT_MAX_MB", "220"))
+# v34.14.22: default 220 -> 320. Live measurement (v34.14.21 health, bot
+# normal steady state): bot VmRSS ~234MB. With the supervisor loop fixed in
+# this version, a 220 cap would kill+respawn the bot every ~90s FOREVER
+# (worker anon ~120MB + bot ~234MB = ~355MB, well under the 512 cgroup, so
+# there is headroom). 320 leaves ~86MB of bot headroom before the kill-cap
+# engages; env NHT_BOT_MAX_MB still overrides.
+_NHT_BOT_MAX_MB = float(os.environ.get("NHT_BOT_MAX_MB", "320"))
 # v34.14.13: kill-for-memory only after this many CONSECUTIVE over-cap 30s
 # samples (default 3 = 90s) -- a transient spike (image download etc.) never
 # restarts the bot. v34.14.11 killed on ONE sample at 140MB, which could
@@ -22809,7 +22815,14 @@ def _nht_bot_supervisor():
     The bot's logic is poll-based, so a restart loses nothing: the next poll
     picks up every waiting record, and a card click during the ~10s restart
     window just needs a retry. The WORKER never restarts for bot memory."""
+    # v34.14.22: _nht_bot_proc and _nht_bot_spawn_failures are ASSIGNED in
+    # the dead/crash branches below, which makes them function-locals --
+    # reading them before that assignment raised UnboundLocalError at
+    # "_p = _nht_bot_proc" on EVERY iteration since v34.14.13, swallowed by
+    # the loop's bare except (live proof: nht.samples 0, last_error "loop:
+    # cannot access local variable '_nht_bot_proc'..."). Declare ALL of them.
     global _nht_bot_rss_mb, _nht_bot_samples, _nht_bot_last_error
+    global _nht_bot_proc, _nht_bot_spawn_failures
     _over_cap = 0
     # v34.14.18: on Render, never spawn the bot child DURING the boot
     # hydrate. The hydrate transiently peaks the worker's anon RSS past
