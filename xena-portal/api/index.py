@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.14.19 nht-bot-rss-getrusage 2026-12-20"
+XENA_BUILD = "v34.14.20 nht-bot-rss-probe 2026-12-20"
 PROMPT_VERSION = "v34.14.9"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -22892,12 +22892,22 @@ def _nht_bot_status():
     _p = _nht_bot_proc
     _hb_age = None
     _evt_age = None
+    _hb_rss = None
+    _hb_peak = None
     try:
         _hb_age = round(time.time() - os.path.getmtime(_NHT_BOT_HEARTBEAT), 1)
         # v34.14.16: also surface when the bot last saw a WS event (card
         # click / reply) -- proves events FLOW, not just that the loop runs.
         with open(_NHT_BOT_HEARTBEAT) as _f:
-            _ev = json.load(_f).get("last_event_ts") or 0
+            _hbd = json.load(_f)
+        _ev = _hbd.get("last_event_ts") or 0
+        # v34.14.20: surface EXACTLY what the bot wrote. v34.14.19 still
+        # showed bot_rss_mb 0.0 live with a fresh heartbeat -- these two
+        # fields decide between "the bot child's own RSS reads fail on
+        # Render" (both 0.0 here) and "the supervisor's read path is
+        # broken" (a value >0 here).
+        _hb_rss = _hbd.get("rss_mb")
+        _hb_peak = _hbd.get("rss_peak_mb")
         if _ev:
             _evt_age = round(time.time() - _ev, 1)
     except Exception:
@@ -22908,6 +22918,8 @@ def _nht_bot_status():
         "bot_pid": (_p.pid if _p else None),
         "bot_alive": bool(_p and _p.poll() is None),
         "bot_rss_mb": _nht_bot_rss_mb,
+        "hb_rss_mb": _hb_rss,
+        "hb_rss_peak_mb": _hb_peak,
         "bot_age_s": (int(time.time() - _nht_bot_spawn_ts) if _nht_bot_spawn_ts else None),
         "heartbeat_age_s": _hb_age,
         "last_event_age_s": _evt_age,
