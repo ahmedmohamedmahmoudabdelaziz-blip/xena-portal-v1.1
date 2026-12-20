@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.14.25 chat-create-fallback 2026-12-21"
+XENA_BUILD = "v34.14.26 chat-prompt-diet 2026-12-21"
 PROMPT_VERSION = "v34.14.9"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -21967,6 +21967,37 @@ def _chat_system_prompt(personality, history=None):
         parts.append(hb)
     return chr(10) + chr(10).join(parts)
 
+# v34.14.26: hard cap on the composed chat prompt (env-tunable).
+CHAT_PROMPT_BUDGET = int(os.environ.get("XENA_CHAT_PROMPT_BUDGET", "6000") or 6000)
+
+def _chat_fit_prompt(personality, history, grounded, budget=None):
+    """v34.14.26 (Ahmed, 2026-12-21 "and the issue still same"): Aily rejects
+    oversized user_messages with 99992402 "field validation failed" -- his
+    Render log caught the rejection at msg_len=11843 on the original send,
+    the fresh-session retry AND the stream lane, killing the stale-session
+    theory. The bloat: the last-8-turns history (up to 1200 chars per turn)
+    rides every prompt uncapped, and the stream route used to store the
+    [LIVE TABLE]-injected text into history. Compose system+history+
+    grounding under a hard char budget: drop the OLDEST turns first (recent
+    context matters most), then the whole history block; the grounding
+    message (today / live rows / rules / the user query itself) is NEVER
+    cut. Trims are logged so size regressions stay visible in Render."""
+    if budget is None:
+        budget = CHAT_PROMPT_BUDGET
+    hist = list(history or [])
+    while True:
+        full = _chat_system_prompt(personality, hist) + "\n\n" + grounded
+        if len(full) <= budget or not hist:
+            break
+        hist = hist[max(1, len(hist) // 2):]
+    if len(full) > budget:
+        logger.warn("aily_prompt_over_budget", msg_len=len(full), budget=budget)
+    elif history and len(hist) < len(history):
+        logger.info("aily_prompt_history_trimmed",
+                    turns_before=len(history), turns_after=len(hist),
+                    msg_len=len(full), budget=budget)
+    return full
+
 def llm_complete(message, session_id="", mode="poll", await_s=30):
     """Plan sec.2/4: the single LLM entry point. Aily is the only provider
     (owner decision 2026-11-19); the fallback/circuit-breaker slots are saved
@@ -22318,9 +22349,11 @@ def aily_chat():
         # v34.4.0 (plan Phase 2 sec.3/4): the system prompt (TRUTH RULES + SCOPE
         # + persona) and the last-8-turns conversation history ride ahead of the
         # per-turn grounding message (date, live records, fence rules).
-        message = (_chat_system_prompt(personality, history) + "\n\n"
-                   + _chat_ground_message(personality, message, email,
-                                          live=(ai_level in ("scoped", "full"))))
+        # v34.14.26: composed under a hard char budget (oldest history turns
+        # dropped first) -- Aily rejects oversized messages with 99992402.
+        message = _chat_fit_prompt(personality, history,
+                                   _chat_ground_message(personality, message, email,
+                                                        live=(ai_level in ("scoped", "full"))))
     tat = _aily_tenant_token()
     if not tat:
         return jsonify({"error": "AILY chat is not configured on the server (FEISHU_APP_ID/SECRET missing)."}), 503
@@ -22657,7 +22690,9 @@ def aily_chat_stream_route():
     _sl, _ss = _ai_access(email, name)
     grounded = _chat_ground_message(personality, message, email,
                                     live=(_sl in ("scoped", "full"))) if personality in CHAT_PERSONALITIES else message
-    full_message = _chat_system_prompt(personality, history) + "\n\n" + grounded
+    # v34.14.26: same hard char budget as the poll route (oldest history
+    # turns dropped first) -- oversized prompts are rejected by Aily 99992402.
+    full_message = _chat_fit_prompt(personality, history, grounded)
     route = _chat_route(message)
     _t0 = time.time()
     # v34.8.0 (Ahmed: "he returned 5 fabricated tickets, none Zohaib's"): the
@@ -22684,21 +22719,15 @@ def aily_chat_stream_route():
                 yield "data: " + json.dumps({"t": "done", "reply": rep, "session_id": session_id or "", "remaining": remaining, "via": "tool"}, ensure_ascii=False) + "\n\n"
             return Response(_tool_gen(), mimetype="text/event-stream",
                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
-    # v34.8.0: the tool could not answer (or it's a free-form data question) --
-    # the model must NOT invent numbers/tickets. Hand it the live summary it can
-    # quote, and forbid fabrication.
-    # v34.12.0: scoped/full only (kb_only must never see live rows), and the
-    # member's scope filters what the model is allowed to quote.
-    if _sl in ("scoped", "full"):
-        try:
-            _live = _query_tickets(tat, message, want_acm_hunting=False, want_group="acm",
-                                   scope=(_ss or None))
-            if _live:
-                message = (message + "\n\n[LIVE TABLE -- the only numbers you may quote. "
-                           "If a ticket number is not listed here, do NOT mention it. "
-                           "Never invent ticket numbers, counts, or ACM names.]\n" + _live)
-        except Exception:
-            pass
+    # v34.14.26: REMOVED the [LIVE TABLE] injection that used to sit here --
+    # full_message was already composed ABOVE, so the injected text never
+    # reached the model; its only effects were a wasted _query_tickets live
+    # scan on every LLM turn and up to 1200 chars of live-table dump stored
+    # into EACH history entry, which is what pushed composed prompts past
+    # Aily's size limit (99992402 at msg_len=11843 -- Ahmed's Render log
+    # 2026-12-21). History stores the user's own words, exactly like the
+    # poll route always did. Anti-fabrication rules still ride in the
+    # grounding message (<rules> block), which is never cut.
     _chat_history_append(email, session_id, "user", message)
 
     def _gen():
