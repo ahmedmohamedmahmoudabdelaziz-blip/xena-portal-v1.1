@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.14.14 nht-bot-spawn-fix 2026-12-20"
+XENA_BUILD = "v34.14.15 nht-bot-sys-import 2026-12-20"
 PROMPT_VERSION = "v34.14.9"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -22713,6 +22713,10 @@ def _nht_spawn_bot():
     global _nht_bot_proc, _nht_bot_spawn_ts, _nht_bot_restarts
     global _nht_bot_spawn_failures, _nht_bot_last_error
     import subprocess
+    import sys  # v34.14.15: sys was never imported at module level; the bare
+    # NameError here is what silently killed the bot child on every spawn
+    # attempt since v34.14.11 (live /api/health: last_error "name 'sys' is
+    # not defined", spawn_failures 1). Import it locally, same as subprocess.
     _runner = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot_runner.py")
 
     _nht_bot_spawn_ts = time.time()
