@@ -170,7 +170,7 @@ check("S2 poll route composes through fitter",
       "message = _chat_fit_prompt(personality, history," in src_text)
 check("S3 LIVE TABLE injection gone",
       "[LIVE TABLE -- the only numbers you may quote" not in src_text)
-check("S4 build tag bumped", 'XENA_BUILD = "v34.14.26 chat-prompt-diet 2026-12-21"' in src_text)
+check("S4 build tag bumped", 'XENA_BUILD = "v34.14.27 chat-persona-dropdown 2026-12-21"' in src_text)
 check("S5 history append stores plain user message (stream)",
       '_chat_history_append(email, session_id, "user", message)' in src_text)
 check("S6 history append stores original body text (poll)",
@@ -181,7 +181,7 @@ check("S8 budget env knob", 'XENA_CHAT_PROMPT_BUDGET' in src_text)
 # ---- FE/BE tag parity (the v34.14.25 lesson: retag in the SAME commit)
 html = open("xena-portal/index.html", encoding="utf-8").read()
 check("S9 FE tag matches BE tag",
-      "window.SAM19_BUILD='v34.14.26 chat-prompt-diet 2026-12-21';" in html)
+      "window.SAM19_BUILD='v34.14.27 chat-persona-dropdown 2026-12-21';" in html)
 
 fails = [n for n, ok, _ in results if not ok]
 print("\n%d/%d passed" % (len(results) - len(fails), len(results)))

@@ -31375,7 +31375,7 @@ document.addEventListener('keydown', function(e){
     if(drawer&&drawer.classList.contains('open')) drawer.classList.remove('open');
 });
 
-window.SAM19_BUILD='v34.14.26 chat-prompt-diet 2026-12-21';
+window.SAM19_BUILD='v34.14.27 chat-persona-dropdown 2026-12-21';
 (function(){
 if(window.__sam19)return;window.__sam19=true;
 
@@ -33263,7 +33263,7 @@ mark.xaHl{background:rgba(250,204,21,.45);color:inherit;border-radius:2px;paddin
 .xaHeadL{display:flex;align-items:center;gap:10px;min-width:0;flex:1 1 auto}
 .xaHeadR{display:flex;align-items:center;gap:6px;flex:none;margin-left:auto}
 .xaPersonaRow{display:none;padding:8px 14px;background:var(--xa-head);border-top:1px solid var(--xa-border)}
-#xaChatPanel.xaPageMode .xaPersonaRow{display:block}
+#xaChatPanel.xaPageMode .xaPersonaRow{display:none}  /* v34.14.27: seg row retired -- the header dropdown is the persona picker now */
 .xaAv{width:32px;height:32px;border-radius:50%;background:var(--xa-ac);color:var(--xa-acink);
   display:grid;place-items:center;font-weight:700;font-size:15px;flex:none}
 #xaChatPanel .xaChatTitle{display:flex;flex-direction:column;line-height:1.15;font-size:15px;
@@ -33286,7 +33286,8 @@ mark.xaHl{background:rgba(250,204,21,.45);color:inherit;border-radius:2px;paddin
 .xaPersonaSeg{display:inline-flex;gap:6px;align-items:center}
 #xaChatPanel.xaPageMode .xaPersonaSeg{background:var(--xa-ink);
   border:1px solid var(--xa-border);border-radius:10px;padding:4px;flex:none;width:max-content}
-#xaChatPanel.xaPageMode #xaChatPersona{display:none}
+/* v34.14.27 (Ahmed): persona picker lives in the header again, as a dropdown
+   next to the language one -- the Samurai/Noora/Analyst button row is gone. */
 .xaPersonaSeg button{height:34px;padding:0 14px;border-radius:8px;border:0;background:transparent;
   color:var(--xa-muted);font-size:13px;font-weight:600;cursor:pointer;font-family:inherit;width:auto;min-width:0;min-height:0;
   display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
@@ -33735,9 +33736,8 @@ h3.xaH{font-size:17px}h4.xaH{font-size:15.5px}h5.xaH,h6.xaH{font-size:14px;color
    instead of colliding. */
 #xaChatPanel .xaHeadL{min-width:0}
 #xaChatPanel .xaChatTitle{min-width:0}
-#xaChatPanel #xaChatPersona{display:none}
-#xaChatPanel .xaPersonaRow{display:block;background:transparent;border-top:0;
-  padding:10px 14px 2px}
+#xaChatPanel #xaChatPersona{display:inline-block}
+#xaChatPanel .xaPersonaRow{display:none}
 #xaChatPanel.xaPageMode .xaPersonaRow{padding:12px 24px 0}
 #xaChatPanel:not(.xaPageMode) #xaEvBtn,
 #xaChatPanel:not(.xaPageMode) #xaChatHist,
@@ -34174,6 +34174,12 @@ function renderChips(){
   else if(XAC.lastEnt && XAC.lastEnt.k === 'agency'){ chips.push({label:'\u{1F3E6} Agency '+XAC.lastEnt.id+' summary', fill:'Summarize what you know about agency '+XAC.lastEnt.id}); }
   chips.push({label:'\u{1F4DD} Draft reply in \u0627\u0644\u0639\u0631\u0628\u064A\u0629', fill:'Draft a polite reply in Arabic for this case: '});
   chips.push({label:'\u{1F4D6} Explain a rule', fill:'Explain the rule about '});
+  /* v34.14.27 (Ahmed): the two fixed quick actions no longer occupy the
+     always-on row above the input (it stole vertical space from the
+     conversation) -- they live in the / commands menu now, and still greet
+     on the empty start screen. Only the CONTEXTUAL chip (ticket/agency from
+     the last answer) keeps the row; the row hides itself when empty. */
+  var fixed = chips.splice(XAC.lastEnt ? 1 : 0, 2);
   var mk = function(c){
     var b = document.createElement('button');
     b.type = 'button'; b.className = 'xaChip'; b.textContent = c.label;
@@ -34183,7 +34189,7 @@ function renderChips(){
   row.innerHTML = '';
   chips.slice(0,3).forEach(function(c){ row.appendChild(mk(c)); });
   var ec = document.getElementById('xaEmptyChips');   /* v34.12.1: same pills under the start-screen cards */
-  if(ec){ ec.innerHTML = ''; chips.slice(0,3).forEach(function(c){ ec.appendChild(mk(c)); }); }
+  if(ec){ ec.innerHTML = ''; chips.concat(fixed).slice(0,3).forEach(function(c){ ec.appendChild(mk(c)); }); }
   if(typeof xaCtxUpdate === 'function'){ xaCtxUpdate(); }
 }
 /* v34.13.1 (Ahmed, Option B): the KB pipeline is owned by the Miaoda app
@@ -34898,6 +34904,8 @@ var SLASH_CMDS = [
   {cmd:'/stale',    desc:'Tickets stuck too long',       fill:'Which tickets are stale?'},
   {cmd:'/compare',  desc:'Compare this week vs last',    fill:'Compare this week vs last week'},
   {cmd:'/reject',   desc:'Why tickets get rejected',     fill:'Why are tickets rejected this month?'},
+  {cmd:'/reply',    desc:'Draft a reply in Arabic',      fill:'Draft a polite reply in Arabic for this case: '},
+  {cmd:'/rule',     desc:'Explain a rule',               fill:'Explain the rule about '},
   {cmd:'/help',     desc:'What can I ask?',              fill:''}
 ];
 function xaSlash(showAll){
