@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.14.27 chat-persona-dropdown 2026-12-21"
+XENA_BUILD = "v34.14.28 chat-route-word-boundary 2026-12-25"
 PROMPT_VERSION = "v34.14.9"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -20517,6 +20517,15 @@ def _chat_route(text):
     tn = _normalize_ar(t).lower()   # v34.12.0: alef/teh-folded form so dialect spellings match
     def has(*words):
         return any(w in tl or w in t or w in tn for w in words)
+    # v34.14.28 (Ahmed screenshot, Dec 25): raw substring matching reads "count"
+    # INSIDE "account", so a bind-rules question ("...the questions required for
+    # the bind request for host account") was routed to the ticket counter and
+    # answered "Today Cairo: 0 ticket(s)". Latin keywords below get
+    # word-boundary matching; multi-word phrases and Arabic/Urdu/Chinese
+    # keywords stay substring (no \b semantics for CJK; phrases carry spaces).
+    def hasw(*words):
+        return any(re.search(r"\b" + re.escape(w) + r"\b", s)
+                   for w in words for s in (tl, t, tn))
     # PII request -> never answer from data (plan sec.1)
     if has("phone", "national id", "passport", "هوية", "جوال", "فون", "رقم الهاتف",
            "شناخت", "فون نمبر", "رابطہ", "电话", "身份证", "联系方式"):
@@ -20563,7 +20572,10 @@ def _chat_route(text):
         return {"intent":"qa","entities":nums,"language":lang,"needs_clarification":False}
     # v34.12.0: Egyptian count words (كام / قد ايه / مجموع) so dialect questions
     # like "كام وكالة الشهر ده" still route to the deterministic counter.
-    if has("how many","count","عدد","كم","كام","قد ايه","قد اية","مجموع","کتنے","多少") and not rule_q and (ctx or nums):
+    # v34.14.28: "count" is word-boundary matched (hasw) so "account" no
+    # longer triggers the ticket counter; "how many" and the Arabic/Urdu/
+    # Chinese count words stay substring as before.
+    if (hasw("count") or has("how many","عدد","كم","كام","قد ايه","قد اية","مجموع","کتنے","多少")) and not rule_q and (ctx or nums):
         return {"intent":"count_tickets","entities":nums,"language":lang,"needs_clarification":False}
     # rules / process -> the model answers from the KB (no live numbers)
     if rule_q and not nums:
