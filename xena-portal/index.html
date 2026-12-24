@@ -31375,7 +31375,7 @@ document.addEventListener('keydown', function(e){
     if(drawer&&drawer.classList.contains('open')) drawer.classList.remove('open');
 });
 
-window.SAM19_BUILD='v34.14.28 chat-route-word-boundary 2026-12-25';
+window.SAM19_BUILD='v34.14.29 chat-answer-images 2026-12-25';
 (function(){
 if(window.__sam19)return;window.__sam19=true;
 
@@ -33308,6 +33308,15 @@ h3.xaH,h4.xaH,h5.xaH,h6.xaH{margin:14px 0 6px;color:var(--xa-text);font-weight:7
 h3.xaH{font-size:17px}h4.xaH{font-size:15.5px}h5.xaH,h6.xaH{font-size:14px;color:var(--xa-muted)}
 .xaList{margin:6px 0;padding-left:22px;color:var(--xa-text)}
 .xaList li{margin:4px 0;line-height:1.55}
+/* v34.14.29: chat answer media (KB pictures + citation links) */
+.xaImgBox{display:inline-block;margin:6px 0;text-decoration:none;max-width:100%}
+.xaChatImg{display:block;max-width:min(420px,100%);max-height:260px;border-radius:10px;border:1px solid var(--xa-border);object-fit:contain;background:var(--xa-bg2)}
+.xaImgCap{display:block;margin-top:4px;font-size:12px;color:var(--xa-muted);line-height:1.4}
+.xaImgBox:hover .xaImgCap{color:var(--xa-text)}
+.xaImgFailed .xaChatImg{display:none}
+.xaImgFailed .xaImgCap::before{content:"🖼 "}
+.xaImgFailed .xaImgCap{color:var(--xa-ac);text-decoration:underline}
+.xaLink{color:var(--xa-ac);text-decoration:underline;word-break:break-all}
 /* Messages surface */
 #xaChatPanel #xaChatMsgs{padding:16px;gap:16px;background:var(--xa-bg)}
 #xaChatPanel .xaMsg{max-width:88%;border-radius:16px}
@@ -34071,12 +34080,55 @@ function savePrefs(){
 function esc(s){
   return String(s).replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
 }
+/* v34.14.29 (Ahmed): answers can now carry KB pictures and citation links.
+   mdLite stashes ![alt](url) / [text](url) BEFORE escaping (a placeholder
+   keeps the text flow), then restores real <img>/<a> via xaMediaHtml.
+   aily-namespace pictures route through /api/chat/img (the tenant login wall
+   blocks direct cross-origin <img>); any load failure degrades to a tappable
+   link -- never a broken-image icon. */
 function mdLite(s){
-  var h = esc(s);
+  var stash = [];
+  var pre = String(s).replace(/!\[([^\]]*)\]\((https?:\/\/[^)\s]+)\)/g, function(m, alt, url){
+    stash.push({t:'img', alt:alt, url:url}); return '\x00M'+(stash.length-1)+'\x00';
+  }).replace(/\[([^\]]+)\]\((https?:\/\/[^)\s]+)\)/g, function(m, txt, url){
+    stash.push({t:'lnk', txt:txt, url:url}); return '\x00M'+(stash.length-1)+'\x00';
+  });
+  var h = esc(pre);
   h = h.replace(/\*\*([^*]+)\*\*/g,'<b>$1</b>');
   h = h.replace(/`([^`]+)`/g,'<code style="background:rgba(148,163,184,.18);padding:1px 5px;border-radius:5px">$1</code>');
   h = h.replace(/\n/g,'<br>');
-  return h;
+  return xaMediaHtml(h, stash);
+}
+function xaMediaHtml(h, stash){
+  if(!stash || !stash.length) return h;
+  return h.replace(/\x00M(\d+)\x00/g, function(m, n){
+    var it = stash[+n]; if(!it) return '';
+    var url = esc(it.url);
+    if(it.t === 'lnk'){
+      return '<a class="xaLink" href="'+url+'" target="_blank" rel="noopener noreferrer">'+esc(it.txt)+' \u{1F517}</a>';
+    }
+    var alt = esc(it.alt || 'Image');
+    var src = url;
+    if(/^https:\/\/micoworld\.feishu\.cn\/al\/api\/v1\/aily\/namespace\//.test(it.url)){
+      src = '/api/chat/img?u='+encodeURIComponent(it.url)+'&email='+encodeURIComponent(loggedEmail||'')+'&user='+encodeURIComponent(loggedUser||'');
+    }
+    return '<a class="xaImgBox" href="'+url+'" target="_blank" rel="noopener noreferrer" title="Open image">'
+         + '<img class="xaChatImg" loading="lazy" alt="'+alt+'" src="'+src+'">'
+         + '<span class="xaImgCap">'+alt+'</span></a>';
+  });
+}
+/* DOMPurify strips inline onerror, so picture failures are caught by
+   listeners bound per bubble. A failed picture becomes a tappable caption
+   link -- never a broken-image icon. */
+function xaBindImgs(root){
+  if(!root || !root.querySelectorAll) return;
+  var imgs = root.querySelectorAll('img.xaChatImg');
+  for(var i=0;i<imgs.length;i++){ (function(im){
+    im.addEventListener('error', function(){
+      var box = im.closest ? im.closest('.xaImgBox') : null;
+      if(box){ box.classList.add('xaImgFailed'); }
+    });
+  })(imgs[i]); }
 }
 function dirFor(text){ return RTL_RE.test(text.slice(0,60)) ? 'rtl' : 'ltr'; }
 /* v34.1 (Ahmed): co-pilot upgrades — per-paragraph BiDi, interactive entity
@@ -34148,7 +34200,7 @@ function renderBot(text){
   var out = xaRenderBlocks(text);
   // v34.1.29 (plan sec.5): DOMPurify as a final pass -- mdLite already escapes
   // everything, this is defense-in-depth so a crafted KB line can never inject HTML.
-  if(typeof window!=='undefined' && window.DOMPurify && window.DOMPurify.sanitize){ return window.DOMPurify.sanitize(out, {ADD_ATTR:['dir','data-k','data-id','title']}); }
+  if(typeof window!=='undefined' && window.DOMPurify && window.DOMPurify.sanitize){ return window.DOMPurify.sanitize(out, {ADD_ATTR:['dir','data-k','data-id','title','target','rel','loading']}); }
   return out;
 }
 function xaRoute(k, id){
@@ -34417,6 +34469,7 @@ function addMsg(text, who, isErr, via){
        verification strip, cite the first ticket/agency as an entity card
        with actions, and stamp the data time in Cairo. */
     d.innerHTML = xaDressPre(text, via) + renderBot(text) + xaDressPost(via);
+    xaBindImgs(d);   /* v34.14.29: failed picture -> tappable caption link */
     xaEvRecord(text, via);
     var sp = document.createElement('button');
     sp.className = 'xaSpeak'; sp.type = 'button'; sp.textContent = '🔊 Listen';

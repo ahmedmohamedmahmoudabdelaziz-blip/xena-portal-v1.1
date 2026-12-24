@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.14.28 chat-route-word-boundary 2026-12-25"
+XENA_BUILD = "v34.14.29 chat-answer-images 2026-12-25"
 PROMPT_VERSION = "v34.14.9"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -11948,6 +11948,69 @@ def proxy_attachment(file_token):
     except Exception as e:
         logger.error("attachment_proxy_failed", file_token=file_token, error=str(e))
         return jsonify({"error": str(e)}), 500
+
+# ─── v34.14.29 (Ahmed): KB answers cite the knowledge docs' screenshots as
+# ![alt](https://micoworld.feishu.cn/al/api/v1/aily/namespace/_system/file_xxx/o/image/download).
+# Cross-origin from the portal those URLs die on the tenant login wall, so the
+# chat widget renders them through this proxy. Strategy: (1) resolve the
+# file's public signed preview_url via the Aily files API and 302 to it (zero
+# byte-copy through Render); (2) if the app lacks aily:file:read or the file
+# isn't API-visible, relay the bytes with the tenant token; (3) else 404 and
+# the widget swaps in a plain "tap to open" link (never a broken-image icon).
+# The allowlist regex below is the SSRF guard: only the tenant's own Aily
+# namespace image path is ever fetched.
+_AILY_IMG_RX = re.compile(
+    r"^https://micoworld\.feishu\.cn/al/api/v1/aily/namespace/[A-Za-z0-9_\-]+/(file_[A-Za-z0-9]+)/o/image/download/?$")
+
+@app.route('/api/chat/img', methods=['GET'])
+def proxy_chat_image():
+    # Same identity model as the chat itself: portal session user/email, AI
+    # module access required. (<img> tags can't send X-User-* headers, so the
+    # widget passes them as query params like the attachment proxy does.)
+    email = sanitize_text(request.args.get('email', ''), 200)
+    name  = sanitize_text(request.args.get('user', '') or request.args.get('name', ''), 120)
+    if not email or "@" not in email:
+        return jsonify({"error": "Sign in required"}), 401
+    if not has_ai_access(email, name):
+        return jsonify({"error": "Access denied"}), 403
+    u = str(request.args.get('u', '') or '').strip()
+    m = _AILY_IMG_RX.match(u)
+    if not m:
+        return jsonify({"error": "URL not allowed"}), 400
+    fid = m.group(1)
+    try:
+        tat = get_tenant_access_token()
+        # (1) public signed preview URL -> cheap 302, browser loads it direct
+        try:
+            r = feishu_session.get(
+                "https://open.feishu.cn/open-apis/aily/v1/files/%s" % fid,
+                params={"with_preview_url": "true"},
+                headers={"Authorization": "Bearer %s" % tat}, timeout=10)
+            j = r.json()
+            if j.get("code") == 0:
+                pu = (((j.get("data") or {}).get("file") or {}).get("preview_url") or {}).get("url")
+                if pu:
+                    red = redirect(pu, code=302)
+                    red.headers["Cache-Control"] = "private, max-age=240"   # signed urls expire
+                    return red
+            else:
+                logger.warn("aily_img_preview_failed", file_id=fid, code=j.get("code"),
+                            msg=str(j.get("msg"))[:120])
+        except Exception as e:
+            logger.warn("aily_img_preview_error", file_id=fid, error=str(e)[:200])
+        # (2) byte relay with the tenant token
+        resp = feishu_session.get(u, headers={"Authorization": "Bearer %s" % tat},
+                                  timeout=20, stream=True, allow_redirects=True)
+        ctype = (resp.headers.get("Content-Type") or "")
+        if resp.status_code == 200 and ctype.lower().startswith("image/"):
+            out = Response(resp.iter_content(chunk_size=64 * 1024), status=200, content_type=ctype)
+            out.headers["Cache-Control"] = "private, max-age=3600"
+            return out
+        logger.error("aily_img_proxy_failed", file_id=fid, status=resp.status_code, ctype=ctype[:60])
+        return jsonify({"error": "Image unavailable"}), 404
+    except Exception as e:
+        logger.error("aily_img_proxy_failed", file_id=fid, error=str(e)[:200])
+        return jsonify({"error": str(e)[:200]}), 500
 
 @app.route('/api/tickets/under-investigation', methods=['GET'])
 @rate_limit(*RATE_LIMIT_RECORDS)
