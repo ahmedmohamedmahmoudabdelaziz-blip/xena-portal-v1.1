@@ -52,11 +52,12 @@ check("T3 evil urls all rejected", not bad, "leaked: %r" % bad if bad else "")
 # ---------- static pins ----------
 check("S1 /api/chat/img route present", "@app.route('/api/chat/img'" in src_py)
 check("S2 preview_url strategy present", "with_preview_url" in src_py)
+check("S2b route auths as the aily chat app", "tat = _aily_tenant_token() or get_tenant_access_token()" in src_py)
 check("S3 FE binds image fallbacks in addMsg", "xaBindImgs(d);" in src_html)
 check("S4 DOMPurify allows target/rel/loading",
       "ADD_ATTR:['dir','data-k','data-id','title','target','rel','loading']" in src_html)
 check("S5 media css present", ".xaChatImg{" in src_html and ".xaImgFailed .xaImgCap::before" in src_html)
-TAG = "v34.14.29 chat-answer-images 2026-12-25"
+TAG = "v34.14.30 chat-img-aily-token 2026-12-25"
 check("S6 BE tag bumped", 'XENA_BUILD = "%s"' % TAG in src_py)
 check("S7 FE tag bumped", "window.SAM19_BUILD='%s';" % TAG in src_html)
 be_tag = re.search(r'XENA_BUILD = "([^"]+)"', src_py).group(1)
@@ -129,4 +130,4 @@ print("=" * 60)
 print("RESULT: %d/%d PASS" % (len(results) - len(fails), len(results)))
 if fails:
     print("FAILING:", fails); sys.exit(1)
-print("ALL GREEN -- v34.14.29 chat-answer-images")
+print("ALL GREEN -- v34.14.30 chat-img-aily-token")

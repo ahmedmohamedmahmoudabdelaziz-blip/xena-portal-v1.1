@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.14.29 chat-answer-images 2026-12-25"
+XENA_BUILD = "v34.14.30 chat-img-aily-token 2026-12-25"
 PROMPT_VERSION = "v34.14.9"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -11979,7 +11979,14 @@ def proxy_chat_image():
         return jsonify({"error": "URL not allowed"}), 400
     fid = m.group(1)
     try:
-        tat = get_tenant_access_token()
+        # v34.14.30 (Ahmed's console question): the aily files API needs the
+        # aily scopes, which live on the AI chat app (FEISHU_APP_ID/SECRET =
+        # "Audition Assistance", aily:agent_chat:* + aily:file:read) -- NOT on
+        # the portal login app (LARK_APP_ID = "Samurai app"). v34.14.29 used
+        # get_tenant_access_token() (login app, no aily scopes) which is why
+        # the preview resolve 404'd live; use the aily token like every other
+        # /open-apis/aily/* call in this file does.
+        tat = _aily_tenant_token() or get_tenant_access_token()
         # (1) public signed preview URL -> cheap 302, browser loads it direct
         try:
             r = feishu_session.get(
