@@ -132,9 +132,26 @@ check("F9 archive twin w/ copy-date Submitted on Copy still matches GT original"
 merged9 = ded([(GT, [{"record_id": "recGT9", "fields": base}]),
                (H1, [{"record_id": "recARCH9", "fields": arch_twin}])])
 check("F10 twin deduped via Original Submitted On", [m["record_id"] for m in merged9] == ["recGT9"])
+# v34.15.2 regression (live-observed 2026-12-29): the snapshot pipeline's
+# field projection dropped "Original Submitted On", so archive SNAPSHOT rows
+# only carried "Submitted on Copy" = the COPY date -> all ~28k archived rows
+# counted in the analytics "Current Month" (Ahmed's screenshot: 10,542
+# December Agency Creations for PK). The archive rows DO carry "Submitted
+# on" with the real date (verified: 28,277/28,277 rows, 0 suspicious), and
+# GT rows have "Submitted on" == "Submitted on Copy" in all 23,846 rows --
+# so "Submitted on" now outranks "Submitted on Copy" everywhere.
+arch_legacy = dict(base)
+arch_legacy["Submitted on"] = "2026-05-14 12:34:07"        # real date, present in snapshots
+arch_legacy["Submitted on Copy"] = "2026-12-27 17:18:42"   # copy date (snapshot lacked Orig field)
+check("F11 snapshot row w/o Original Submitted On still matches via Submitted on",
+      sig(base) == sig(arch_legacy), sig(base) + " vs " + sig(arch_legacy))
+merged11 = ded([(GT, [{"record_id": "recGT11", "fields": base}]),
+                (H2, [{"record_id": "recARCH11", "fields": arch_legacy}])])
+check("F12 legacy snapshot twin deduped", [m["record_id"] for m in merged11] == ["recGT11"])
+
 
 # ---------- 4. BE static pins ----------
-check("S1 BE build tag", 'XENA_BUILD = "v34.15.1 archive-signature-date-fix 2026-12-29"' in src_py)
+check("S1 BE build tag", 'XENA_BUILD = "v34.15.2 archive-snapshot-date-fix 2026-12-29"' in src_py)
 check("S2 query table order constant", "_QUERY_TABLE_ORDER = [REQUESTS_TABLE_ID]" in src_py)
 check("S3 archive snapshot loader", "def _get_archive_snapshot_items():" in src_py)
 check("S4 merge wrapper keeps the old name", "def get_requests_table_snapshot(from_dt=None):" in src_py
@@ -166,7 +183,7 @@ check("R7 archive projection inherits Requests aliases",
       all(t["aliases"] == req["aliases"] for t in arch_entries.values()))
 
 # ---------- 6. FE static pins ----------
-check("P1 FE build tag", "window.SAM19_BUILD='v34.15.1 archive-signature-date-fix 2026-12-29';" in src_html)
+check("P1 FE build tag", "window.SAM19_BUILD='v34.15.2 archive-snapshot-date-fix 2026-12-29';" in src_html)
 check("P2 chip css", ".qy-src-chip{" in src_html)
 check("P3 source chip on 3 card spots", src_html.count("📦 ${escHtml(r.source)}") == 3,
       str(src_html.count("📦 ${escHtml(r.source)}")))
@@ -235,4 +252,4 @@ print("=" * 60)
 print("RESULT: %d/%d PASS" % (len(results) - len(fails), len(results)))
 if fails:
     print("FAILING:", fails); sys.exit(1)
-print("ALL GREEN -- v34.15.1 archive-signature-date-fix")
+print("ALL GREEN -- v34.15.2 archive-snapshot-date-fix")

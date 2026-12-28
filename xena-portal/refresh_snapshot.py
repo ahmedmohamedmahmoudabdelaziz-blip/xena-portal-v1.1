@@ -456,7 +456,13 @@ TABLES = [
         "date_fields": ["Last Modified Date", "Submitted on Copy", "Submitted on", "Created Time"],
         "human_keys": ["Agency Code", "User ID", "Bd Code", "BD Code", "NID Number", "NID", "Respondents", "Otherapp ID", "Otherapp Name", "Other App Name", "Acm Name (PK)", "Acm Name (IN)", "Acm", "Assigned Member"],
         "aliases": [
-            "Numbering", "Submitted on Copy", "Submitted on", "Created Time", "Date",
+            # v34.15.2: "Original Submitted On" added -- it only exists in the
+            # archive tables (writable DateTime the copy job fills with the real
+            # submission date); the GT simply doesn't have the column, so the
+            # valid_fields schema filter drops it there. Without it the archive
+            # snapshots dated every archived row by its COPY date, which pushed
+            # ~28k historical rows into the analytics "Current Month" bucket.
+            "Numbering", "Original Submitted On", "Submitted on Copy", "Submitted on", "Created Time", "Date",
             # "Last Modified Date" rides in the projection so max_date_ms can
             # compute the next run's `since` from it (prev snapshot rows must
             # carry the field, otherwise since falls back to submitted date).
