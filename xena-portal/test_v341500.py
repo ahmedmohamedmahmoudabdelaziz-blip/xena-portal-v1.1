@@ -117,8 +117,24 @@ check("F7 signature-less rows always kept", len(nosig) == 2)
 only_arch = ded([(GT, []), (H1, [{"record_id": "solo", "fields": base}])])
 check("F8 archive-only row flows through after GT deletion", [m["record_id"] for m in only_arch] == ["solo"])
 
+# v34.15.1 regression (live-observed 2026-12-29): the copy job CANNOT write the
+# auto CreatedTime field "Submitted on Copy" in the archive, so the twin's
+# "Submitted on Copy" = copy date (e.g. 2026-12-27) while the GT original's =
+# the real submission date -- signatures mismatched and the twin was NOT
+# deduped (live query user_id=28824241 returned GT #1474 + Archive H1 #2).
+# Fix: "Original Submitted On" (written by the copy job with the real date,
+# 0 rows missing it in H1/H2) takes priority in the signature date.
+arch_twin = dict(base)
+arch_twin["Original Submitted On"] = "2026-05-14 12:34:07"   # real date, carried by copy job
+arch_twin["Submitted on Copy"] = "2026-12-27 17:18:42"       # archive row creation = copy date
+check("F9 archive twin w/ copy-date Submitted on Copy still matches GT original",
+      sig(base) == sig(arch_twin), sig(base) + " vs " + sig(arch_twin))
+merged9 = ded([(GT, [{"record_id": "recGT9", "fields": base}]),
+               (H1, [{"record_id": "recARCH9", "fields": arch_twin}])])
+check("F10 twin deduped via Original Submitted On", [m["record_id"] for m in merged9] == ["recGT9"])
+
 # ---------- 4. BE static pins ----------
-check("S1 BE build tag", 'XENA_BUILD = "v34.15.0 archive-live-query 2026-12-29"' in src_py)
+check("S1 BE build tag", 'XENA_BUILD = "v34.15.1 archive-signature-date-fix 2026-12-29"' in src_py)
 check("S2 query table order constant", "_QUERY_TABLE_ORDER = [REQUESTS_TABLE_ID]" in src_py)
 check("S3 archive snapshot loader", "def _get_archive_snapshot_items():" in src_py)
 check("S4 merge wrapper keeps the old name", "def get_requests_table_snapshot(from_dt=None):" in src_py
@@ -150,7 +166,7 @@ check("R7 archive projection inherits Requests aliases",
       all(t["aliases"] == req["aliases"] for t in arch_entries.values()))
 
 # ---------- 6. FE static pins ----------
-check("P1 FE build tag", "window.SAM19_BUILD='v34.15.0 archive-live-query 2026-12-29';" in src_html)
+check("P1 FE build tag", "window.SAM19_BUILD='v34.15.1 archive-signature-date-fix 2026-12-29';" in src_html)
 check("P2 chip css", ".qy-src-chip{" in src_html)
 check("P3 source chip on 3 card spots", src_html.count("📦 ${escHtml(r.source)}") == 3,
       str(src_html.count("📦 ${escHtml(r.source)}")))
@@ -219,4 +235,4 @@ print("=" * 60)
 print("RESULT: %d/%d PASS" % (len(results) - len(fails), len(results)))
 if fails:
     print("FAILING:", fails); sys.exit(1)
-print("ALL GREEN -- v34.15.0 archive-live-query")
+print("ALL GREEN -- v34.15.1 archive-signature-date-fix")

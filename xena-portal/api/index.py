@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.15.0 archive-live-query 2026-12-29"
+XENA_BUILD = "v34.15.1 archive-signature-date-fix 2026-12-29"
 PROMPT_VERSION = "v34.14.9"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -2872,7 +2872,7 @@ def fetch_feishu_records(table_id, from_dt=None, max_seconds=None, max_records=N
                         if _flds:
                             for _sf in strip_fields:
                                 _flds.pop(_sf, None)
-                    raw_date = get_field_local(item.get("fields", {}), "Submitted on Copy", "Submitted on", "Created Time", "Date")
+                    raw_date = get_field_local(item.get("fields", {}), "Original Submitted On", "Submitted on Copy", "Submitted on", "Created Time", "Date")
                     record_dt = parse_feishu_date(raw_date)
                     if record_dt:
                         valid_dates_in_page += 1
@@ -2991,7 +2991,7 @@ def fetch_requests_sharded(from_dt=None, to_dt=None, field_names=REQUESTS_ANALYT
     filtered_items = []
     for item in items:
         if from_dt or to_dt:
-            raw_date = get_field_local(item.get("fields", {}), "Submitted on Copy", "Submitted on", "Created Time")
+            raw_date = get_field_local(item.get("fields", {}), "Original Submitted On", "Submitted on Copy", "Submitted on", "Created Time")
             dt = parse_feishu_date(raw_date)
             if dt:
                 if from_dt and dt < from_dt: continue
@@ -3136,7 +3136,7 @@ def fetch_agency_data(code, query_type="points", allowed_acms=None, allowed_regs
 
     for r in hist_items:
         hf = r.get("fields", {})
-        h_date = parse_feishu_date(get_field_local(hf, "Submitted on Copy", "Submitted on", "Created Time"))
+        h_date = parse_feishu_date(get_field_local(hf, "Original Submitted On", "Submitted on Copy", "Submitted on", "Created Time"))
         
         if not h_date or h_date.month != cm or h_date.year != cy: continue
 
@@ -3289,7 +3289,7 @@ def fetch_agency_data(code, query_type="points", allowed_acms=None, allowed_regs
 
 def _build_field_map_safe(item: dict) -> dict:
     fields = item.get("fields", {})
-    raw_date   = get_field_local(fields,"Submitted on Copy","Submitted on","Created Time")
+    raw_date   = get_field_local(fields,"Original Submitted On","Submitted on Copy","Submitted on","Created Time")
     raw_type   = get_field_local(fields,"Request Type","Request type","Type","Category")
     raw_status = get_field_local(fields,"Status","Request Status","Agency Status","State")
     raw_region = get_field_local(fields,"Region","Agency Region")
@@ -3369,7 +3369,7 @@ def run_analytics(all_items, from_dt, to_dt, region_filter, acm_filter, type_fil
         scan_items = []
         for _item in all_items:
             _f = _item.get("fields", {})
-            _d = parse_feishu_date(get_field_local(_f, "Submitted on Copy", "Submitted on", "Created Time"))
+            _d = parse_feishu_date(get_field_local(_f, "Original Submitted On", "Submitted on Copy", "Submitted on", "Created Time"))
             if not _d: continue
             if from_dt and _d < from_dt: continue
             if to_dt and _d >= to_dt: continue
@@ -6402,7 +6402,7 @@ CHARGE_TICKET_LITE_FIELDS = [
 # (aliases included; pruned against the live schema before use).
 HISTORY_LITE_FIELDS = [
     "Numbering", "Agency Code",
-    "Submitted on Copy", "Submitted on", "Created Time",
+    "Original Submitted On", "Submitted on Copy", "Submitted on", "Created Time",
     "Request Type", "Type", "Status", "Request Status", "Target Type",
     "Point Balance", "Agency Point Privilege", "Privilege", "Agency Privilege",
     "Counter", "Qty", "Quantities Input", "Latest Usage Tracker",
@@ -8685,7 +8685,7 @@ def _request_row_signature(fields):
     identical between an original and its archive twin. The minute floor
     absorbs the sub-second truncation the copy's datetime write introduced.
     Rows with no usable identity return '' and are NEVER deduped."""
-    sub_raw = get_field_local(fields, "Submitted on Copy", "Submitted on", "Created Time")
+    sub_raw = get_field_local(fields, "Original Submitted On", "Submitted on Copy", "Submitted on", "Created Time")
     sub_dt = parse_feishu_date(sub_raw)
     sub_key = sub_dt.strftime("%Y%m%d%H%M") if sub_dt else extract_field_text(sub_raw).strip()
     parts = [
@@ -8918,7 +8918,7 @@ def _query_format_results(all_items, allowed_acms_set, allowed_regs_set):
         if "all" not in allowed_acms_set and acm.lower().strip() not in allowed_acms_set: continue
         if "all" not in allowed_regs_set and region not in allowed_regs_set: continue
 
-        submitted_raw = get_field_local(fields, "Submitted on Copy", "Submitted on", "Created Time")
+        submitted_raw = get_field_local(fields, "Original Submitted On", "Submitted on Copy", "Submitted on", "Created Time")
         submitted_dt  = parse_feishu_date(submitted_raw)
 
         results.append({
@@ -9433,7 +9433,7 @@ def my_requests():
     # Local, timezone-exact post-filter -- see the big comment above for why this
     # replaced the Feishu-side ExactDate conditions.
     def _in_local_window(it):
-        ms = _extract_epoch_ms(get_field_local(it.get("fields", {}), "Submitted on Copy", "Submitted on", "Created Time"))
+        ms = _extract_epoch_ms(get_field_local(it.get("fields", {}), "Original Submitted On", "Submitted on Copy", "Submitted on", "Created Time"))
         return bool(ms) and from_ms <= ms < to_ms_exclusive
     all_items = [it for it in fast_items if _in_local_window(it)]
     fetch_complete, stop_reason = fast_complete, fast_reason
@@ -9457,7 +9457,7 @@ def my_requests():
     for item in all_items:
         fields = item.get("fields", {})
         
-        raw_date = get_field_local(fields, "Submitted on Copy", "Submitted on", "Created Time")
+        raw_date = get_field_local(fields, "Original Submitted On", "Submitted on Copy", "Submitted on", "Created Time")
         # Format in the VIEWER'S local timezone (not hardcoded Cairo +3h).
         _ms = _extract_epoch_ms(raw_date)
         if _ms:
@@ -10516,7 +10516,7 @@ def agency_list():
         # was always going to show midnight no matter which field fed it. Switched
         # to the same _extract_epoch_ms() + viewer-timezone conversion that
         # /api/my-requests already uses successfully, instead of reinventing it.
-        raw_date = get_field_local(fields, "Submitted on Copy", "Submitted on", "Created Time")
+        raw_date = get_field_local(fields, "Original Submitted On", "Submitted on Copy", "Submitted on", "Created Time")
         dt = parse_feishu_date(raw_date)  # kept for the day-level date-range filter below
         _ms = _extract_epoch_ms(raw_date)
         if _ms:
@@ -11540,7 +11540,7 @@ def compute_agency_privilege_ledger(points_items, requests_items, acm_filter, re
         code = extract_field_text(get_field_local(f, "Agency Code")).strip()
         if code not in base_points_map:
             continue
-        d = parse_feishu_date(get_field_local(f, "Submitted on Copy", "Submitted on", "Created Time"))
+        d = parse_feishu_date(get_field_local(f, "Original Submitted On", "Submitted on Copy", "Submitted on", "Created Time"))
         if not d or d.month != cur_month or d.year != cur_year:
             continue
         raw_privilege = extract_field_text(get_field_local(f, "Agency Point Privilege", "Privilege", "Agency Privilege")).strip()
@@ -11624,7 +11624,7 @@ def compute_single_agency_target_ledger(points_items, requests_items, code):
             continue
         if extract_field_text(get_field_local(f, "Agency Code")).strip() != code:
             continue
-        d = parse_feishu_date(get_field_local(f, "Submitted on Copy", "Submitted on", "Created Time"))
+        d = parse_feishu_date(get_field_local(f, "Original Submitted On", "Submitted on Copy", "Submitted on", "Created Time"))
         if not d or d.month != cur_month or d.year != cur_year:
             continue
         priv_type = classify_privilege_type(extract_field_text(get_field_local(f, "Agency Point Privilege", "Privilege", "Agency Privilege")).strip())
@@ -12313,7 +12313,7 @@ def list_under_investigation():
     rows = []
     for item in items:
         fields = item.get("fields", {})
-        submitted_raw = get_field_local(fields, "Submitted on Copy", "Submitted on", "Created Time")
+        submitted_raw = get_field_local(fields, "Original Submitted On", "Submitted on Copy", "Submitted on", "Created Time")
         submitted_dt  = parse_feishu_date(submitted_raw)
         # Phase 10.13.1: ACM is one column in the grid -- the sheet splits it
         # into "Acm Name (IN)" / "Acm Name (PK)", so show whichever is filled.
@@ -19140,7 +19140,7 @@ def _aud_metrics_for_range(items, d0, d1):
     daily = {}
     for it in (items or []):
         f = it.get("fields") or {}
-        sub = _aud_ticket_ms(f, "Submitted on Copy", "Submitted on", "Created Time")
+        sub = _aud_ticket_ms(f, "Original Submitted On", "Submitted on Copy", "Submitted on", "Created Time")
         if not sub or not (d0 <= sub < d1):
             continue
         st = (extract_field_text(get_field_local(f, "Request Status", "Status")) or "").strip()
@@ -19307,7 +19307,7 @@ AILY_KB_SYNC_BUDGET_S = 20                # v34.1.18: tighter so a cold start (t
 # Fetch projection for knowledge text. PII fields (NID / phone / contact) are
 # deliberately ABSENT -- projection is the first line of defense.
 KB_TICKET_FIELDS = [
-    "Numbering", "Submitted on Copy", "Submitted on", "Created Time", "Request Type",
+    "Numbering", "Original Submitted On", "Submitted on Copy", "Submitted on", "Created Time", "Request Type",
     "Status", "Request Status", "Region",
     "Points", "Agency Points", "Base Points", "Total Points", "Point",
     "Reward Points", "Points Change",
@@ -19512,7 +19512,7 @@ def _kb_ticket_line(fields):
 
     # ---- date / month (clean, aggregatable) ----
     date_s, month_s = "", ""
-    for df in ("Submitted on Copy", "Submitted on", "Created Time"):
+    for df in ("Original Submitted On", "Submitted on Copy", "Submitted on", "Created Time"):
         raw = get_field_local(fields, df)
         if raw is None:
             continue
