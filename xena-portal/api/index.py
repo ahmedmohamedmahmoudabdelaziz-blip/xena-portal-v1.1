@@ -38,11 +38,32 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.14.30 chat-img-aily-token 2026-12-25"
+XENA_BUILD = "v34.15.0 archive-live-query 2026-12-29"
 PROMPT_VERSION = "v34.14.9"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
 REQUESTS_TABLE_ID = "tblFMYa3dP3Ciu0V"
+
+# v34.15.0 (archive project): the four archive tables live in the SAME base
+# with the SAME schema as the Grand Table. Live search (/api/query,
+# /api/query/batch -- the duplicate radar) fans out across GT + these tables;
+# /api/requests/single + /api/requests/pictures fall back to them when a
+# record_id is not found in GT; and the analytics snapshot view merges their
+# daily snapshots (built by refresh_snapshot.py) into the Grand Table view
+# with cross-table dedupe.
+ARCHIVE_TABLES = [
+    {"id": "tblOz2eQvRP4QpxK", "name": "Archive 2026 H1", "file": "requests_archive_2026h1.json"},
+    {"id": "tbl7t5xNjBPNErS2", "name": "Archive 2026 H2", "file": "requests_archive_2026h2.json"},
+    {"id": "tblzHOQmsOJitGAA", "name": "Archive 2027 H1", "file": "requests_archive_2027h1.json"},
+    {"id": "tbleaLlK24VS7Def", "name": "Archive 2027 H2", "file": "requests_archive_2027h2.json"},
+]
+ARCHIVE_TABLE_IDS = frozenset(t["id"] for t in ARCHIVE_TABLES)
+# Priority order for cross-table dedupe: a row copied into an archive is the
+# SAME logical ticket as its Grand Table original (copies carry no GT
+# record_id / numbering), so while the originals still live in GT the archive
+# twin is dropped everywhere (search + analytics). After GT deletion day the
+# archive row becomes the only copy and flows through.
+_QUERY_TABLE_ORDER = [REQUESTS_TABLE_ID] + [t["id"] for t in ARCHIVE_TABLES]
 POINTS_TABLE_ID   = "tbl6LYUxGi8tlkJH"
 ACCESS_TABLE_ID   = "tbl3wweYCpmDmDSx"
 
@@ -4325,8 +4346,10 @@ def ensure_background_sync_started():
 GET_SNAPSHOT_COLD_FETCH_BUDGET_SECONDS = 20
 
 
-def get_requests_table_snapshot(from_dt=None):
-    # v34.11.5 (Render only): serve the hydrated in-memory snapshot FIRST. The
+def _get_requests_table_snapshot_grand(from_dt=None):
+    # v34.11.5 (Render only): serve the hydrated in-memory snapshot FIRST.
+    # v34.15.0: renamed -- the public get_requests_table_snapshot() below now
+    # merges the archive snapshots into this Grand Table view. The
     # old local/GitHub tier below re-downloaded + re-parsed the same ~29MB
     # snapshot into a SECOND resident copy (_local_json_cache) -- two copies of
     # the table on a 512MB box is what tripped the OOM kills. One canonical
@@ -4406,6 +4429,84 @@ def get_requests_table_snapshot(from_dt=None):
         return local_data, set(local_data[0].get("fields", {}).keys()) if local_data else set(), False, f"stale_snapshot{age_note}", True
 
     return live_items, live_keys, live_complete, live_reason, False
+
+# ── v34.15.0: archive snapshots merged into the analytics view ─────────
+# The GitHub data repo carries one snapshot per archive table (rebuilt DAILY
+# by refresh_snapshot.py -- archives only change on deletion day and the
+# monthly archive cadence, so the 30-min GT cadence would burn Actions
+# minutes for nothing). They load through the same _remote_buildsnap tier as
+# the GT snapshot (sha-skip cache included) and merge into the requests view
+# with cross-table dedupe: while a row's Grand Table original is still live,
+# its archive twin is dropped, so counts never double during the transition
+# window; after GT deletion the archive rows are the only copies left.
+_archive_snap = {"ts": 0.0, "items": [], "keys": set()}
+_archive_snap_lock = threading.Lock()
+ARCHIVE_SNAPSHOT_TTL_SECONDS = 3600   # archives are static; re-check hourly
+
+def _get_archive_snapshot_items():
+    """Return (items, keys) of all archive snapshots, tagged with their source
+    table. Cached for ARCHIVE_SNAPSHOT_TTL_SECONDS; a table whose snapshot is
+    missing/failed is skipped (its rows just don't appear)."""
+    now = time.time()
+    with _archive_snap_lock:
+        if _archive_snap["ts"] and now - _archive_snap["ts"] < ARCHIVE_SNAPSHOT_TTL_SECONDS:
+            return _archive_snap["items"], _archive_snap["keys"]
+    merged, keys = [], set()
+    for t in ARCHIVE_TABLES:
+        try:
+            data, _gen, _src = _remote_buildsnap(t["file"], strip_fields=SNAPSHOT_STRIP)
+        except Exception as _e:
+            logger.warn("archive_snap_error", table=t["id"], error=str(_e))
+            continue
+        if not data:
+            continue
+        for _it in data:
+            _it["_src_table_id"] = t["id"]
+            _it["_src_name"] = t["name"]
+            keys.update((_it.get("fields") or {}).keys())
+        merged.extend(data)
+    if merged:
+        with _archive_snap_lock:
+            _archive_snap["items"] = merged
+            _archive_snap["keys"] = keys
+            _archive_snap["ts"] = now
+    return _archive_snap["items"], _archive_snap["keys"]
+
+_merged_requests_cache = {"gt_ref": None, "arch_ts": 0.0, "result": None}
+
+def get_requests_table_snapshot(from_dt=None):
+    """Grand Table snapshot + archive snapshots as ONE analytics view, deduped
+    by content signature (v34.15.0). Live ticket paths (/api/query,
+    /api/query/batch, /api/requests/*) do NOT come through here -- they hit
+    Feishu directly per Ahmed's standing rule."""
+    items, keys, complete, reason, from_cache = _get_requests_table_snapshot_grand(from_dt=from_dt)
+    arch_items, arch_keys = _get_archive_snapshot_items()
+    if not arch_items:
+        return items, keys, complete, reason, from_cache
+    arch_ts = _archive_snap["ts"]
+    cached = _merged_requests_cache
+    if (cached["result"] is not None and cached["gt_ref"] is items
+            and cached["arch_ts"] == arch_ts):
+        return cached["result"]
+    if not items:
+        result = (list(arch_items), set(arch_keys), complete, reason, from_cache)
+    else:
+        seen = set()
+        for it in items:
+            sig = _request_row_signature(it.get("fields") or {})
+            if sig:
+                seen.add(sig)
+        merged = list(items)
+        for it in arch_items:
+            sig = _request_row_signature(it.get("fields") or {})
+            if sig:
+                if sig in seen:
+                    continue
+                seen.add(sig)
+            merged.append(it)
+        result = (merged, set(keys or set()) | arch_keys, complete, reason, from_cache)
+    cached.update({"gt_ref": items, "arch_ts": arch_ts, "result": result})
+    return result
 
 REDIS_KEY_POINTS_SNAPSHOT = "xena:snapshot:points_table"
 # v34.11.4 (2026-12-05): Render-aware stuck guard. The 300s value was tuned for
@@ -6539,6 +6640,41 @@ def _wallet_verify_put(wallet_record_id, headers, fields_payload, expected_used,
     return False, (f"Could not reach Feishu to update the wallet ({last_err}). "
                    "As far as we can verify NOTHING was deducted -- please check the agency wallet in the sheet before trying again."), 502
 
+def _fetch_record_multi_table(record_id, tat, table_hint=""):
+    """v34.15.0: GET one record by id, archive-aware. An archive row's
+    record_id does not exist in the Grand Table (archives hold the COPIES;
+    the GT originals are deleted on deletion day), so honor an explicit
+    ?table= hint, then GT, then the archive tables. Returns
+    (record, table_id, error)."""
+    tried, order = set(), []
+    candidates = []
+    if table_hint in ARCHIVE_TABLE_IDS or table_hint == REQUESTS_TABLE_ID:
+        candidates.append(table_hint)
+    candidates.append(REQUESTS_TABLE_ID)
+    candidates.extend(t["id"] for t in ARCHIVE_TABLES)
+    for tid in candidates:
+        if tid and tid not in tried:
+            tried.add(tid)
+            order.append(tid)
+    last_err = "Record not found"
+    for pos, tid in enumerate(order):
+        url = f"https://open.feishu.cn/open-apis/bitable/v1/apps/{BASE_ID}/tables/{tid}/records/{record_id}"
+        # First candidate keeps the legacy latency profile (tries=2); the
+        # archive fallbacks get one quick shot each so a not-found row fails
+        # fast instead of serially burning 5 x (2 x 8s).
+        tries = 2 if pos == 0 else 1
+        try:
+            resp = _feishu_get(url, headers={"Authorization": f"Bearer {tat}"},
+                               timeout=8, tries=tries, retry_timeout=12)
+            data = resp.json()
+        except Exception as e:
+            last_err = str(e)
+            continue
+        if data.get("code") == 0:
+            return (data.get("data") or {}).get("record") or {}, tid, None
+        last_err = data.get("msg") or f"code {data.get('code')}"
+    return None, None, last_err
+
 @app.route('/api/requests/single', methods=['GET'])
 def get_single_request():
     record_id = sanitize_text(request.args.get('record_id',''))
@@ -6546,19 +6682,16 @@ def get_single_request():
         return jsonify({"success": False, "error": "Missing record_id"}), 400
 
     tat = get_tenant_access_token()
-    url = f"https://open.feishu.cn/open-apis/bitable/v1/apps/{BASE_ID}/tables/{REQUESTS_TABLE_ID}/records/{record_id}"
-    try:
-        resp = _feishu_get(url, headers={"Authorization": f"Bearer {tat}"}, timeout=8, tries=2, retry_timeout=12)
-        data = resp.json()
-        if data.get("code") == 0:
-            # Phase 10.47: teach the name resolver the people on this ticket
-            # (person fields carry real display names) so comments/chips stop
-            # falling back to masked "user-xxxx" without any contact scope.
-            _harvest_person_names((data["data"]["record"] or {}).get("fields"))
-            return jsonify({"success": True, "record": data["data"]["record"]})
-        return jsonify({"success": False, "error": data.get("msg")}), 400
-    except Exception as e:
-        return jsonify({"success": False, "error": str(e)}), 500
+    # v34.15.0: archive-aware fetch (?table=<id> hint, then GT, then archives)
+    table_hint = sanitize_text(request.args.get('table', ''))
+    record, table_id, err = _fetch_record_multi_table(record_id, tat, table_hint=table_hint)
+    if record is not None:
+        # Phase 10.47: teach the name resolver the people on this ticket
+        # (person fields carry real display names) so comments/chips stop
+        # falling back to masked "user-xxxx" without any contact scope.
+        _harvest_person_names((record or {}).get("fields"))
+        return jsonify({"success": True, "record": record, "table": table_id})
+    return jsonify({"success": False, "error": err or "Record not found"}), 400
 
 @app.route('/api/requests/pictures', methods=['GET'])
 @rate_limit(*RATE_LIMIT_RECORDS)
@@ -6584,13 +6717,13 @@ def get_request_pictures():
             {"field": "Evidence Screen", "pics": [{"name": "evidence-1.png", "url": "/api/attachments/mock_tok_1?field_id=fldhBymdRS"}]},
         ]})
     tat = get_tenant_access_token()
-    url = f"https://open.feishu.cn/open-apis/bitable/v1/apps/{BASE_ID}/tables/{REQUESTS_TABLE_ID}/records/{record_id}"
+    # v34.15.0: archive-aware fetch (?table=<id> hint, then GT, then archives)
+    table_hint = sanitize_text(request.args.get('table', ''))
+    record, table_id, err = _fetch_record_multi_table(record_id, tat, table_hint=table_hint)
+    if record is None:
+        return jsonify({"success": False, "error": err or "Record not found"}), 400
     try:
-        resp = _feishu_get(url, headers={"Authorization": f"Bearer {tat}"}, timeout=8, tries=2, retry_timeout=12)
-        data = resp.json()
-        if data.get("code") != 0:
-            return jsonify({"success": False, "error": data.get("msg")}), 400
-        fields = data["data"]["record"].get("fields", {})
+        fields = record.get("fields", {})
         groups = []
         for att_field, fid in ATTACHMENT_FIELD_IDS.items():
             pics = extract_attachments(fields.get(att_field), fid)
@@ -8536,11 +8669,69 @@ def points_search():
 # shared with /api/query/batch so BOTH endpoints run byte-for-byte the same
 # search per field (same aliases, same operator order, same first-working-combo
 # rule, same result shaping). Any future fix here automatically applies to both.
-def _query_search_url_and_headers(tat):
+def _query_search_url_and_headers(tat, table_id=None):
+    """v34.15.0: table_id added (default = Grand Table) so live search and
+    the duplicate radar fan out across the archive tables too."""
     return (
-        f"https://open.feishu.cn/open-apis/bitable/v1/apps/{BASE_ID}/tables/{REQUESTS_TABLE_ID}/records/search?automatic_fields=true",
+        f"https://open.feishu.cn/open-apis/bitable/v1/apps/{BASE_ID}/tables/{table_id or REQUESTS_TABLE_ID}/records/search?automatic_fields=true",
         {"Authorization": f"Bearer {tat}", "Content-Type": "application/json"},
     )
+
+def _request_row_signature(fields):
+    """v34.15.0: content signature of a request row, used to drop an archive
+    copy while its Grand Table original is still live (and the rare H1/H2
+    double-copy). The copy job carried every writable field across verbatim,
+    so (submission minute + identity IDs + agency + type + respondents) is
+    identical between an original and its archive twin. The minute floor
+    absorbs the sub-second truncation the copy's datetime write introduced.
+    Rows with no usable identity return '' and are NEVER deduped."""
+    sub_raw = get_field_local(fields, "Submitted on Copy", "Submitted on", "Created Time")
+    sub_dt = parse_feishu_date(sub_raw)
+    sub_key = sub_dt.strftime("%Y%m%d%H%M") if sub_dt else extract_field_text(sub_raw).strip()
+    parts = [
+        sub_key,
+        extract_field_text(get_field_local(fields, "User ID")),
+        extract_field_text(get_field_local(fields, "Otherapp ID", "Otherapp Name", "Other App Name")),
+        extract_field_text(get_field_local(fields, "Agency Code")),
+        extract_field_text(get_field_local(fields, "Request Type", "Type")),
+        extract_field_text(get_field_local(fields, "Respondents", "Created By")),
+    ]
+    parts = [p.strip().lower() for p in parts]
+    if not any(parts):
+        return ""
+    return "|".join(parts)
+
+def _tag_query_items(items, table_id):
+    """Stamp each raw Feishu item with its source table so
+    _query_format_results can carry it onto the response rows."""
+    name = "Grand Table"
+    for _t in ARCHIVE_TABLES:
+        if _t["id"] == table_id:
+            name = _t["name"]
+            break
+    for it in items:
+        it["_src_table_id"] = table_id
+        it["_src_name"] = name
+    return items
+
+def _dedupe_across_tables(tagged):
+    """tagged = [(table_id, items)] in priority order (Grand Table first, then
+    the archives). One merged, source-tagged list with cross-table copies
+    removed: while an original still lives in the Grand Table, its archive
+    twin (same content signature) is the same logical ticket and is dropped;
+    the archive copy only appears once the GT original is deleted. Rows
+    without a usable signature are always kept."""
+    seen, out = set(), []
+    for table_id, items in tagged:
+        for it in items:
+            sig = _request_row_signature(it.get("fields") or {})
+            if sig:
+                if sig in seen:
+                    continue
+                seen.add(sig)
+            _tag_query_items([it], table_id)
+            out.append(it)
+    return out
 
 def _query_combos_for_field(field, value):
     """Every (alias, operator, value) combination tried for one field, in the
@@ -8736,6 +8927,10 @@ def _query_format_results(all_items, allowed_acms_set, allowed_regs_set):
             # Audition-access buttons (View Pictures / Open in Ticket Workspace)
             # can act on the exact record.
             "record_id":        item.get("record_id"),
+            # v34.15.0: which table this row lives in (Grand Table / Archive
+            # 2026 H1 / ...) -- the frontend shows an archive chip on these.
+            "source":           item.get("_src_name") or "Grand Table",
+            "source_table":     item.get("_src_table_id") or REQUESTS_TABLE_ID,
             "numbering":        extract_field_text(get_field_local(fields, "Numbering")),
             "request_type":     extract_field_text(get_field_local(fields, "Request Type", "Type")),
             "submitted_on":     submitted_dt.strftime("%Y-%m-%d") if submitted_dt else extract_field_text(submitted_raw),
@@ -8831,7 +9026,6 @@ def query_records_batch():
         return jsonify({"responses": responses})
 
     tat = get_tenant_access_token()
-    search_url, headers = _query_search_url_and_headers(tat)
 
     jobs = []       # (response_index, field, value, exact) for valid entries
     for idx, (field, value, err) in enumerate(normalized):
@@ -8843,12 +9037,17 @@ def query_records_batch():
         if err:
             responses[idx] = {"error": err, "field": field, "value": value}
 
-    # ── Phase 10.14 fast path: ONE OR-search for the whole scan ──
+    # ── Phase 10.14 fast path: ONE OR-search per table for the whole scan ──
     # Gated on every value being all-digits (always true for the radar's
     # User ID / Otherapp ID / NID) so the server-side slot classification is
     # an exact reproduction of Feishu's own per-condition decision. Any
     # non-digit value takes the legacy probe below instead -- zero accuracy
     # risk either way.
+    # v34.15.0: the scan fans out across the Grand Table + the 4 archive
+    # tables (identical schema) -- one OR search per table, fired in
+    # parallel; hits are tagged with their source table and cross-table
+    # deduped (an archive copy of a row still live in GT is the same logical
+    # ticket, so the twin is dropped while the original exists).
     if jobs and all(value.isdigit() for _, _, value, _exact in jobs):
         combo_map = _query_combo_map_get()
         conditions, chosen = [], {}
@@ -8863,11 +9062,23 @@ def query_records_batch():
         for alias, _op in chosen.values():
             if alias not in projection:
                 projection.append(alias)
-        or_res = _query_try_or_search(search_url, headers, conditions, projection)
-        if or_res.get("ok"):
+
+        def _or_for_table(tid):
+            url, hdrs = _query_search_url_and_headers(tat, table_id=tid)
+            res = _query_try_or_search(url, hdrs, conditions, projection)
+            res["table_id"] = tid
+            return res
+
+        with ThreadPoolExecutor(max_workers=min(5, len(_QUERY_TABLE_ORDER))) as executor:
+            or_results = list(executor.map(_or_for_table, _QUERY_TABLE_ORDER))
+
+        if all(r.get("ok") for r in or_results):
+            merged_items = _dedupe_across_tables(
+                [(r["table_id"], r["items"]) for r in or_results])
+            all_complete = all(r.get("complete", True) for r in or_results)
             for idx, field, value, exact in jobs:
                 alias, op = chosen[field]
-                slot_items = [it for it in or_res["items"]
+                slot_items = [it for it in merged_items
                               if _query_local_match(it.get("fields", {}) or {}, field, op, value)]
                 if exact:
                     # Phase 27: keep only rows whose field value IS the
@@ -8877,17 +9088,17 @@ def query_records_batch():
                                   if _query_local_exact(it.get("fields", {}) or {}, field, value)]
                 results = _query_format_results(slot_items, allowed_acms_set, allowed_regs_set)
                 responses[idx] = {"results": results, "count": len(results), "field": field, "value": value,
-                                  "fetch_complete": or_res["complete"],
-                                  "stop_reason": ("" if or_res["complete"] else "page_cap_reached"),
+                                  "fetch_complete": all_complete,
+                                  "stop_reason": ("" if all_complete else "page_cap_reached"),
                                   "served_from_background_cache": False}
             if not combo_map:
                 # First good scan on this instance -- remember the aliases
                 # that worked so later scans skip straight to them.
                 _query_combo_map_set({f: [a, o] for f, (a, o) in chosen.items()})
             return jsonify({"responses": responses})
-        # The OR filter was rejected (a column got renamed / schema changed):
-        # drop the stale alias map and fall through to the legacy probe,
-        # which re-teaches the cache below from its per-field winners.
+        # At least one table rejected the OR filter (a column got renamed /
+        # schema drift): drop the stale alias map and fall through to the
+        # legacy probe, which re-teaches the cache from its per-table winners.
         if combo_map:
             _query_combo_map_drop()
 
@@ -8895,42 +9106,60 @@ def query_records_batch():
     # The exact pre-10.14 behavior, kept as the automatic fallback (non-digit
     # values, OR filter rejected) and as the teacher for the alias cache:
     # each field's first working combo is what the OR path reuses next scan.
-    # Fire every field's combos on ONE shared pool -- the same combos 3
-    # separate calls would have run, picked apart per field afterwards. The
-    # worker ceiling stays at 9 (the per-request ceiling /api/query always
-    # had), so this is actually GENTLER on Feishu's QPS than 3 parallel calls.
-    all_combos = []
+    # v34.15.0: run per table (GT + archives), then merge per field with
+    # cross-table dedupe. Tables are probed SEQUENTIALLY, each with its own
+    # 9-worker combo wave exactly like before, so the multi-table fan-out
+    # stays as gentle on Feishu's QPS as the single-table probe was.
     legacy_jobs = []  # (response_index, field, value, exact, combos)
     for idx, field, value, exact in jobs:
         combos = _query_combos_for_field(field, value)
         legacy_jobs.append((idx, field, value, exact, combos))
-        all_combos.extend(combos)
 
-    combo_results = {}
-    if all_combos:
-        with ThreadPoolExecutor(max_workers=min(9, len(all_combos))) as executor:
-            for res in executor.map(lambda c: _query_try_combo(search_url, headers, c), all_combos):
-                combo_results[res["combo"]] = res
+    per_table_results = []  # (table_id, {combo: res})
+    for tid in _QUERY_TABLE_ORDER:
+        url, hdrs = _query_search_url_and_headers(tat, table_id=tid)
+        all_combos = []
+        for _idx, _f, _v, _e, combos in legacy_jobs:
+            all_combos.extend(combos)
+        combo_results = {}
+        if all_combos:
+            with ThreadPoolExecutor(max_workers=min(9, len(all_combos))) as executor:
+                for res in executor.map(lambda c: _query_try_combo(url, hdrs, c), all_combos):
+                    combo_results[res["combo"]] = res
+        per_table_results.append((tid, combo_results))
 
     learned = {}
+    # field -> [(table_id, items)]: a field succeeds when ANY table returned
+    # rows for it (the archive twin may be the only copy left).
+    field_tables = {}
+    field_stop = {}
+    for tid, combo_results in per_table_results:
+        for idx, field, value, exact, combos in legacy_jobs:
+            results_by_combo = {c: combo_results.get(c) for c in combos}
+            all_items, fetch_complete, stop_reason, success = _query_pick_first_ok(combos, results_by_combo)
+            if success:
+                field_tables.setdefault(field, []).append((tid, all_items))
+                winner = next((c for c in combos if (results_by_combo.get(c) or {}).get("ok")), None)
+                if winner:
+                    learned[field] = [winner[0], winner[1]]
+            elif stop_reason and field not in field_stop:
+                field_stop[field] = stop_reason
+
     for idx, field, value, exact, combos in legacy_jobs:
-        results_by_combo = {c: combo_results.get(c) for c in combos}
-        all_items, fetch_complete, stop_reason, success = _query_pick_first_ok(combos, results_by_combo)
-        if not success:
-            responses[idx] = {"error": f"Data fetch failed: Feishu API Error: {stop_reason or 'Invalid Filter.'}",
+        tagged = field_tables.get(field) or []
+        if not tagged:
+            responses[idx] = {"error": f"Data fetch failed: Feishu API Error: {field_stop.get(field) or 'Invalid Filter.'}",
                               "field": field, "value": value}
             continue
+        all_items = _dedupe_across_tables(tagged)
         if exact:
             # Phase 27: same exact-only rule on the legacy probe path.
             all_items = [it for it in all_items
                          if _query_local_exact(it.get("fields", {}) or {}, field, value)]
-        winner = next((c for c in combos if (results_by_combo.get(c) or {}).get("ok")), None)
-        if winner:
-            learned[field] = [winner[0], winner[1]]
         results = _query_format_results(all_items, allowed_acms_set, allowed_regs_set)
         responses[idx] = {"results": results, "count": len(results), "field": field, "value": value,
-                          "fetch_complete": fetch_complete,
-                          "stop_reason": ("" if fetch_complete else stop_reason),
+                          "fetch_complete": True,
+                          "stop_reason": "",
                           "served_from_background_cache": False}
 
     if learned:
@@ -8969,7 +9198,6 @@ def query_records():
         fetch_complete, stop_reason, success = True, "", True
     else:
         tat = get_tenant_access_token()
-        search_url, headers = _query_search_url_and_headers(tat)
         # Phase 10.7: the combo search + first-working-combo pick now run
         # through the shared helpers (/api/query/batch uses them too), so both
         # endpoints can never drift apart.
@@ -8982,14 +9210,33 @@ def query_records():
         # /api/requests/single calls (and the old top-3 warm prefetches are
         # gone -- FEWER calls than before). /api/query/batch keeps its slim
         # projection on purpose (radar rows never open a workspace).
-        results_by_combo = {}
-        with ThreadPoolExecutor(max_workers=min(9, len(combos) or 1)) as executor:
-            for res in executor.map(lambda c: _query_try_combo(search_url, headers, c, projection=None), combos):
-                results_by_combo[res["combo"]] = res
+        #
+        # v34.15.0: the same probe runs against the Grand Table + the 4
+        # archive tables (identical schema) -- up to 3 tables at a time with
+        # up to 4 combos each (~12 concurrent Feishu calls max, close to the
+        # old single-table 9), then merge with cross-table dedupe (the
+        # archive twin of a still-live GT row is dropped).
+        def _probe_table(tid):
+            url, hdrs = _query_search_url_and_headers(tat, table_id=tid)
+            results_by_combo = {}
+            with ThreadPoolExecutor(max_workers=min(4, len(combos) or 1)) as executor:
+                for res in executor.map(lambda c: _query_try_combo(url, hdrs, c, projection=None), combos):
+                    results_by_combo[res["combo"]] = res
+            _items, _complete, _stop, _success = _query_pick_first_ok(combos, results_by_combo)
+            return {"table_id": tid, "items": _items, "complete": _complete,
+                    "stop": _stop, "success": _success}
 
-        all_items, fetch_complete, stop_reason, success = _query_pick_first_ok(combos, results_by_combo)
+        with ThreadPoolExecutor(max_workers=min(3, len(_QUERY_TABLE_ORDER))) as executor:
+            probed = list(executor.map(_probe_table, _QUERY_TABLE_ORDER))
 
-        if not success: return jsonify({"error": f"Data fetch failed: Feishu API Error: {stop_reason or 'Invalid Filter.'}"}), 502
+        ok_tables = [(p["table_id"], p["items"]) for p in probed if p["success"]]
+        if not ok_tables:
+            stop_reason = next((p["stop"] for p in probed if p["stop"]), "")
+            return jsonify({"error": f"Data fetch failed: Feishu API Error: {stop_reason or 'Invalid Filter.'}"}), 502
+        fetch_complete = all(p["complete"] for p in probed if p["success"])
+        stop_reason = "" if fetch_complete else next((p["stop"] for p in probed if p["success"] and p["stop"]), "")
+
+        all_items = _dedupe_across_tables(ok_tables)
 
         if exact:
             # Phase 27: exact value only (spaces before/after ignored).

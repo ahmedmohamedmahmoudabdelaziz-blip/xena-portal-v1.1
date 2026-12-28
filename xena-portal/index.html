@@ -289,6 +289,7 @@ window.xenaTrace = function () {
         .qy-card:hover::before { background: linear-gradient(90deg, var(--accent-cyan), var(--accent-purple)); }
         .qy-card-head{display:flex;justify-content:space-between;align-items:flex-start;margin-bottom:16px;padding-bottom:14px;border-bottom:1px dashed var(--border)}
         .qy-card-num{font-size:1.1rem;font-weight:800;color:var(--accent-cyan); letter-spacing: 0.5px;}
+        .qy-src-chip{font-size:.66rem;font-weight:700;color:#b3a6ff;background:rgba(139,123,255,.12);border:1px solid rgba(139,123,255,.35);padding:1px 7px;border-radius:10px;margin-left:6px;vertical-align:2px;white-space:nowrap;}
         .qy-card-type{font-size:.78rem;color:var(--text-muted);margin-top:4px; font-weight:500;}
         .qy-status-pill{font-size:.72rem;font-weight:700;padding:5px 12px;border-radius:20px;white-space:nowrap;text-transform:capitalize; border:1px solid transparent;}
         .qy-status-done{background:rgba(0,230,118,.12);color:var(--accent-green); border-color:rgba(0,230,118,.3);}
@@ -16629,7 +16630,7 @@ async function runQuery(){
             <div class="qy-card">
                 <div class="qy-card-head">
                     <div>
-                        <div class="qy-card-num">#${escHtml(r.numbering||'—')}</div>
+                        <div class="qy-card-num">#${escHtml(r.numbering||'—')}${r.source&&r.source!=='Grand Table'?`<span class="qy-src-chip">📦 ${escHtml(r.source)}</span>`:''}</div>
                         <div class="qy-card-type">${escHtml(r.request_type||'Request')}</div>
                     </div>
                     <span class="qy-status-pill ${qyStatusClass(r.status)}">${escHtml(r.status||'—')}</span>
@@ -16736,7 +16737,7 @@ function myReqRenderPage(page) {
             <div class="qy-card">
                 <div class="qy-card-head">
                     <div>
-                        <div class="qy-card-num">#${escHtml(r.numbering||'—')}</div>
+                        <div class="qy-card-num">#${escHtml(r.numbering||'—')}${r.source&&r.source!=='Grand Table'?`<span class="qy-src-chip">📦 ${escHtml(r.source)}</span>`:''}</div>
                         <div class="qy-card-type">${escHtml(r.request_type||'Request')}</div>
                     </div>
                     <span class="qy-status-pill ${qyStatusClass(r.status)}">${escHtml(r.status||'—')}</span>
@@ -22680,7 +22681,7 @@ async function twRadarCheck(opts) {
             // Phase 10.7 (Ahmed): the green bubble shows on AUTO scans too --
             // a silent clean pass reads as "the radar didn't run". It stays
             // until its own ✕, like every other bubble.
-            twRadarSetMsg(`<span class="aws-dup-clean">🟢 No duplicate</span> — User ID / Otherapp ID / NID are all clear.${twRadarSheetLine()}${firstError ? '<div class="twx-radar-sheet">⚠️ One search had an issue — click 📡 to re-run.</div>' : ''}`, true);
+            twRadarSetMsg(`<span class="aws-dup-clean">🟢 No duplicate</span> — User ID / Otherapp ID / NID are all clear across the Grand Table + Archives.${twRadarSheetLine()}${firstError ? '<div class="twx-radar-sheet">⚠️ One search had an issue — click 📡 to re-run.</div>' : ''}`, true);
             if (firstError && !isAuto) ToastManager.show('Duplicate check: ' + firstError, 'warning', 6000);
             if (btn) { btn.disabled = false; btn.classList.remove('scanning'); }
             return;
@@ -22688,19 +22689,23 @@ async function twRadarCheck(opts) {
 
         const n = twRadarMatches.length;
         const byField = new Map();
+        let anyArchiveHit = false;
         twRadarMatches.forEach(({ record, matchedOn }) => {
+            const inArchive = !!(record.source && record.source !== 'Grand Table');
+            if (inArchive) anyArchiveHit = true;
             matchedOn.forEach(label => {
                 if (!byField.has(label)) byField.set(label, []);
-                byField.get(label).push('#' + (record.numbering || '—'));
+                byField.get(label).push('#' + (record.numbering || '—') + (inArchive ? ' 📦' : ''));
             });
         });
+        const dupScope = anyArchiveHit ? 'in Grand Table + Archives Ticket' : 'in Grand Table Ticket';
         const hitLines = ['User ID', 'Otherapp ID', 'NID Number']
             .filter(f => byField.has(f))
             .map(f => {
                 const nums = byField.get(f);
                 const shown = nums.slice(0, 6).map(escHtml).join(', ');
                 const more = nums.length > 6 ? ` … (+${nums.length - 6} more)` : '';
-                return `<div class="aws-dup-hit">🔴 <b>${escHtml(f)}</b> in Grand Table Ticket: ${shown}${more}</div>`;
+                return `<div class="aws-dup-hit">🔴 <b>${escHtml(f)}</b> ${dupScope}: ${shown}${more}</div>`;
             })
             .join('');
         const verdictHtml = `<div class="aws-dup-verdict">${hitLines}${twRadarSheetLine()}<div class="aws-dup-cta">👆 Click to review the ${n} matching request${n === 1 ? '' : 's'}</div></div>`;
@@ -25348,12 +25353,16 @@ async function auditCheckDuplicates(opts) {
         // share it. The whole verdict is clickable and opens the match cards.
         const n = auditDupMatches.length;
         const byField = new Map(); // field label -> [ticket numbers]
+        let anyArchiveHit = false;
         auditDupMatches.forEach(({ record, matchedOn }) => {
+            const inArchive = !!(record.source && record.source !== 'Grand Table');
+            if (inArchive) anyArchiveHit = true;
             matchedOn.forEach(label => {
                 if (!byField.has(label)) byField.set(label, []);
-                byField.get(label).push('#' + (record.numbering || '—'));
+                byField.get(label).push('#' + (record.numbering || '—') + (inArchive ? ' 📦' : ''));
             });
         });
+        const dupScope = anyArchiveHit ? 'in Grand Table + Archives Ticket' : 'in Grand Table Ticket';
         const hitLines = ['User ID', 'Otherapp ID', 'NID Number']
             .filter(f => byField.has(f))
             .map(f => {
@@ -25362,7 +25371,7 @@ async function auditCheckDuplicates(opts) {
                 const nums = byField.get(f);
                 const shown = nums.slice(0, 6).map(escHtml).join(', ');
                 const more = nums.length > 6 ? ` … (+${nums.length - 6} more)` : '';
-                return `<div class="aws-dup-hit">🔴 <b>${escHtml(f)}</b> in Grand Table Ticket: ${shown}${more}</div>`;
+                return `<div class="aws-dup-hit">🔴 <b>${escHtml(f)}</b> ${dupScope}: ${shown}${more}</div>`;
             })
             .join('');
         if (summaryEl) summaryEl.innerHTML = `<div class="aws-dup-verdict" onclick="auditRevealDuplicates()" title="Show the matching requests">${hitLines}<div class="aws-dup-cta">👆 Click to review the ${n} matching request${n === 1 ? '' : 's'} before filing</div></div>`;
@@ -25443,7 +25452,7 @@ function auditDupCardHtml(r, matchedOn) {
         <div class="qy-card">
             <div class="qy-card-head">
                 <div>
-                    <div class="qy-card-num">#${escHtml(r.numbering || '—')}</div>
+                    <div class="qy-card-num">#${escHtml(r.numbering || '—')}${r.source&&r.source!=='Grand Table'?`<span class="qy-src-chip">📦 ${escHtml(r.source)}</span>`:''}</div>
                     <div class="qy-card-type">${escHtml(r.request_type || 'Request')}</div>
                 </div>
                 <span class="qy-status-pill ${qyStatusClass(r.status)}">${escHtml(r.status || '—')}</span>
@@ -31375,7 +31384,7 @@ document.addEventListener('keydown', function(e){
     if(drawer&&drawer.classList.contains('open')) drawer.classList.remove('open');
 });
 
-window.SAM19_BUILD='v34.14.30 chat-img-aily-token 2026-12-25';
+window.SAM19_BUILD='v34.15.0 archive-live-query 2026-12-29';
 (function(){
 if(window.__sam19)return;window.__sam19=true;
 

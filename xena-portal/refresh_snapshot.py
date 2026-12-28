@@ -64,8 +64,11 @@ whole table every 30 minutes:
   - Points + Access stay FULL every run: they are small (5.7k / 8 rows)
     and Points balances change via row EDITS, which a date filter can't
     see.
-  - All 4 tables still fetch in PARALLEL (ThreadPoolExecutor(4)) - that
+  - All tables still fetch in PARALLEL (ThreadPoolExecutor(6)) - that
     was already true since Phase 53; the log only *looks* sequential.
+    v34.15.0: the 4 archive tables (same base, same schema as Requests) are
+    on a DAILY gate - they are static between deletion day and the monthly
+    archive cadence, so a 30-min re-pull would only burn Actions minutes.
   - FORCE_FULL=1 env forces every table full (manual dispatch input in
     the workflow).
 
@@ -115,6 +118,10 @@ INCREMENTAL_OVERLAP_MS = 2 * 86400 * 1000   # 2-day lookback past the newest row
 FULL_REFRESH_INTERVAL_S = 8 * 3600         # backstop: re-read EVERY row of an
                                             # incremental table at most 8 h apart, so
                                             # edits to old rows surface within 8 h.
+DAILY_REFRESH_INTERVAL_S = 23 * 3600        # v34.15.0: "daily" tables (the archives)
+                                            # refresh at most once per 23 h; the cron
+                                            # runs every 30 min, so 23 h guarantees one
+                                            # refresh per calendar day even with jitter.
 FILTER_FUZZ_WARN_MS = 3 * 86400 * 1000     # if filtered results contain rows older
                                             # than this below `since`, the filter is
                                             # probably not being applied -> warn (the
@@ -508,6 +515,28 @@ TABLES = [
     }
 ]
 
+# ── v34.15.0: the four archive tables (SAME base, SAME schema as Requests) ──
+# They hold the copies of the closed Apr-Nov Grand Table rows. Static between
+# deletion day and the monthly archive cadence -> "full" mode on a DAILY gate.
+# The projection is inherited from the Requests entry so the Render side can
+# merge these snapshots into the analytics view with the exact same fields.
+_REQ_TABLE_ENTRY = next(t for t in TABLES if t["filename"] == "requests.json")
+for _arch_id, _arch_file, _arch_label in [
+    ("tblOz2eQvRP4QpxK", "requests_archive_2026h1.json", "Archive 2026 H1"),
+    ("tbl7t5xNjBPNErS2", "requests_archive_2026h2.json", "Archive 2026 H2"),
+    ("tblzHOQmsOJitGAA", "requests_archive_2027h1.json", "Archive 2027 H1"),
+    ("tbleaLlK24VS7Def", "requests_archive_2027h2.json", "Archive 2027 H2"),
+]:
+    TABLES.append({
+        "id": _arch_id,
+        "filename": _arch_file,
+        "label": _arch_label,
+        "mode": "full",
+        "daily": True,
+        "human_keys": list(_REQ_TABLE_ENTRY["human_keys"]),
+        "aliases": list(_REQ_TABLE_ENTRY["aliases"]),
+    })
+
 
 # ── Fetch phase (safety guards live here) ───────────────────────────────────
 
@@ -795,6 +824,16 @@ def main():
         old_entry = old_tables.get(name) if isinstance(old_tables.get(name), dict) else {}
         plan = {"prev": None, "force_full": force_full_env,
                 "full_fallback": not force_full_env, "old_entry": old_entry}
+        # v34.15.0: daily-gated tables (the static archives) refresh at most
+        # once per DAILY_REFRESH_INTERVAL_S. A skip carries the previous meta
+        # entry (and its blob) completely untouched. FORCE_FULL overrides.
+        if t.get("daily") and not force_full_env:
+            last_run = old_entry.get("generated_at") or 0
+            if old_entry.get("ok") and last_run and now - last_run < DAILY_REFRESH_INTERVAL_S:
+                plan["skip"] = True
+                plans[name] = plan
+                log(f"⏭️  [{t['label']}] daily snapshot is {int((now-last_run)//3600)}h old (< {DAILY_REFRESH_INTERVAL_S//3600}h gate) - skipping this run")
+                continue
         if t.get("mode") == "incremental" and not force_full_env:
             last_full_at = old_entry.get("last_full_at") or 0
             if not last_full_at:
@@ -813,12 +852,13 @@ def main():
 
     # 3) Fetch all tables in parallel (network-bound, up to 10 min each).
     results = {}
-    with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as executor:
         futures = {executor.submit(fetch_table_snapshot, t, app_id, app_secret, base_id,
                                    prev_records=plans[t["filename"].rsplit(".", 1)[0]]["prev"],
                                    force_full=plans[t["filename"].rsplit(".", 1)[0]]["force_full"],
                                    full_fallback=plans[t["filename"].rsplit(".", 1)[0]]["full_fallback"]): t
-                   for t in TABLES}
+                   for t in TABLES
+                   if not plans[t["filename"].rsplit(".", 1)[0]].get("skip")}
         for fut in concurrent.futures.as_completed(futures):
             label = futures[fut]["label"]
             try:
@@ -842,6 +882,13 @@ def main():
     for t in TABLES:
         name = t["filename"].rsplit(".", 1)[0]
         label = t["label"]
+        if plans[name].get("skip"):
+            # Daily gate: no fetch happened - carry the previous meta entry
+            # (its blob rides along via base_tree) so the next run still sees
+            # the real age of the last refresh.
+            new_tables[name] = dict(plans[name]["old_entry"])
+            statuses[label] = {"ok": True, "detail": "skipped (daily gate, <23h since last refresh)"}
+            continue
         ok, detail, data, mode = results[label]
         old_entry = plans[name]["old_entry"]
         old_file = old_entry.get("file") or f"{name}.json.gz"
@@ -913,11 +960,12 @@ def main():
     }
     updates["meta.json"] = repo.create_blob(json.dumps(meta, ensure_ascii=False, indent=1).encode("utf-8"))
 
+    n_skipped = sum(1 for p in plans.values() if p.get("skip"))
     commit = repo.push(tree_sha, updates,
-                       f"data snapshot {now_iso} ({ok_count}/{len(TABLES)} tables ok)")
+                       f"data snapshot {now_iso} ({ok_count}/{len(TABLES)-n_skipped} tables ok, {n_skipped} daily-skipped)")
 
     log("=" * 50)
-    log(f"🏁 Done: {ok_count}/{len(TABLES)} tables refreshed. Commit {commit[:8]} (root commit, history-free).")
+    log(f"🏁 Done: {ok_count}/{len(TABLES)-n_skipped} tables refreshed ({n_skipped} daily-skipped). Commit {commit[:8]} (root commit, history-free).")
     for label, s in statuses.items():
         log(f"   {'✅' if s['ok'] else '❌'} {label}: {s['detail']}")
     log("=" * 50)
