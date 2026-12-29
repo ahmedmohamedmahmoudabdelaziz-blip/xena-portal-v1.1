@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.15.2 archive-snapshot-date-fix 2026-12-29"
+XENA_BUILD = "v34.15.3 crm-mark-failed-duplicated-export-region-split 2026-12-29"
 PROMPT_VERSION = "v34.14.9"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -12960,7 +12960,7 @@ def crm_groups_mark():
     if not isinstance(record_ids, list):
         record_ids = []
     result = sanitize_text(body.get('result') or 'Created')
-    if result not in ("Created", "Failed"):  # the select's only two options
+    if result not in ("Created", "Failed", "Duplicated"):  # the select's options (v34.15.3: + Duplicated)
         result = "Created"
 
     perms = get_user_permissions(email, user)

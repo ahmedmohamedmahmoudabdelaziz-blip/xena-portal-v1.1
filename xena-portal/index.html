@@ -6530,7 +6530,7 @@ html{background:var(--bg);min-height:100%}
                     <div style="display:flex;justify-content:space-between;align-items:center;gap:14px;flex-wrap:wrap">
                         <div>
                             <h3 class="ltq-title">👥 CRM Group</h3>
-                            <p class="ltq-subtitle">Approved <b>CRM Create Group</b> requests whose <b>Group status = Not created</b>. Export the two upload sheets, create the groups / bind the ACMs, then tick the rows and <b>Mark Created</b> — it writes <b>Group status = Created</b> on the ticket in the Grand Table itself.</p>
+                            <p class="ltq-subtitle">Approved <b>CRM Create Group</b> requests whose <b>Group status = Not created</b>. Export the two upload sheets (separate files per region, max 100 rows each), create the groups / bind the ACMs, then tick the rows and <b>Mark Created / Failed / Duplicated</b> — it writes that <b>Group status</b> on the ticket in the Grand Table itself.</p>
                         </div>
                         <button class="btn btn-primary" id="crmSearchBtn" onclick="crmSearch()">🔍 Search</button>
                     </div>
@@ -6539,9 +6539,11 @@ html{background:var(--bg);min-height:100%}
                 <div class="card rw-card" id="crmCard" style="display:none">
                     <div class="rw-head">
                         <div class="rw-title">👥 Groups to create <span class="rw-badge" id="crmBadge">0</span></div>
-                        <button type="button" class="btn btn-outline rw-copy" id="crmExpBind" disabled onclick="crmExportBind()" title="Download the bind-ACM upload sheet (ID / Manager Email) for every listed group">⬇ Export bind-ACM sheet</button>
-                        <button type="button" class="btn btn-outline rw-copy" id="crmExpGroup" disabled onclick="crmExportGroup()" title="Download the batch-create-groups upload sheet (exact template, max 100 groups per file) for every listed group">⬇ Export create-group sheet</button>
-                        <button type="button" class="btn btn-primary rw-apply" id="crmApply" disabled onclick="crmMark()">✓ Mark Created</button>
+                        <button type="button" class="btn btn-outline rw-copy" id="crmExpBind" disabled onclick="crmExportBind()" title="Download the bind-ACM upload sheet (ID / Manager Email) for every listed group — separate files per region (IN / PK), max 100 rows per file, today's date in the file name">⬇ Export bind-ACM sheet</button>
+                        <button type="button" class="btn btn-outline rw-copy" id="crmExpGroup" disabled onclick="crmExportGroup()" title="Download the batch-create-groups upload sheet (exact template) — separate files per region (IN / PK), max 100 groups per file, today's date in the file name">⬇ Export create-group sheet</button>
+                        <button type="button" class="btn btn-primary rw-apply" id="crmApply" disabled onclick="crmMark('Created')" title="Write Group status = Created on the selected tickets">✓ Mark Created</button>
+                        <button type="button" class="btn btn-outline rw-apply" id="crmApplyFail" disabled onclick="crmMark('Failed')" title="Write Group status = Failed on the selected tickets">✗ Mark Failed</button>
+                        <button type="button" class="btn btn-outline rw-apply" id="crmApplyDup" disabled onclick="crmMark('Duplicated')" title="Write Group status = Duplicated on the selected tickets">⧉ Mark Duplicated</button>
                     </div>
                     <div class="rw-table-wrap">
                         <table class="rw-table" id="crmTable">
@@ -16138,25 +16140,38 @@ function crmRefreshHead() {
         head.checked = boxes.length > 0 && n === boxes.length;
         head.indeterminate = n > 0 && n < boxes.length;
     }
-    const btn = document.getElementById('crmApply');
-    if (btn) {
-        btn.disabled = n === 0;
-        btn.textContent = n ? `✓ Mark Created (${n})` : '✓ Mark Created';
-    }
+    // v34.15.3 (Ahmed): three mark buttons now — Created / Failed /
+    // Duplicated — each writes its own Group status on the tickets.
+    const markBtns = [
+        ['crmApply', '✓ Mark Created'],
+        ['crmApplyFail', '✗ Mark Failed'],
+        ['crmApplyDup', '⧉ Mark Duplicated']
+    ];
+    markBtns.forEach(([id, label]) => {
+        const btn = document.getElementById(id);
+        if (btn) {
+            btn.disabled = n === 0;
+            btn.textContent = n ? `${label} (${n})` : label;
+        }
+    });
 }
 
-async function crmMark() {
+async function crmMark(result) {
+    result = result || 'Created';
     if (previewMode) { ToastManager.show('👁 Preview mode is view-only.', 'warning'); return; }
     const boxes = [...document.querySelectorAll('#crmTbody .crm-ck')].filter(b => b.checked);
     const ids = boxes.map(b => b.closest('tr').dataset.rid).filter(Boolean);
     if (!ids.length) return;
-    const btn = document.getElementById('crmApply');
-    if (btn) { btn.disabled = true; btn.textContent = '⏳ Marking…'; }
+    const btnIds = ['crmApply', 'crmApplyFail', 'crmApplyDup'];
+    const btns = btnIds.map(id => document.getElementById(id)).filter(Boolean);
+    btns.forEach(b => { b.disabled = true; });
+    const clicked = document.getElementById(result === 'Failed' ? 'crmApplyFail' : result === 'Duplicated' ? 'crmApplyDup' : 'crmApply');
+    if (clicked) clicked.textContent = '⏳ Marking…';
     try {
         const res = await fetch('/api/crm-groups/mark', {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ user: loggedUser, email: loggedEmail, record_ids: ids, result: 'Created', uat: (typeof loggedUat !== 'undefined' ? loggedUat : (localStorage.getItem('xenaUat') || '')) })
+            body: JSON.stringify({ user: loggedUser, email: loggedEmail, record_ids: ids, result: result, uat: (typeof loggedUat !== 'undefined' ? loggedUat : (localStorage.getItem('xenaUat') || '')) })
         });
         const data = await res.json();
         if (!res.ok || data.error) throw new Error(data.error || 'Mark failed');
@@ -16180,7 +16195,7 @@ async function crmMark() {
         }
         crmRefreshHead();
         ToastManager.show(removed
-            ? `✅ ${removed} group${removed === 1 ? '' : 's'} marked as Created in the Grand Table.`
+            ? `✅ ${removed} group${removed === 1 ? '' : 's'} marked as ${result} in the Grand Table.`
             : 'Nothing was marked.', removed ? 'success' : 'warning');
         if (failedIds.size) {
             const errs = [...new Set((data.failures || []).map(f => f.error).filter(Boolean))].join(' | ');
@@ -16193,7 +16208,7 @@ async function crmMark() {
                 : 'Nothing waiting to be created right now. 🎉';
         }
     } catch (e) {
-        ToastManager.show('Mark created failed: ' + e.message, 'error');
+        ToastManager.show('Mark ' + result + ' failed: ' + e.message, 'error');
         crmRefreshHead();
     }
 }
@@ -16225,20 +16240,42 @@ function _crmExcelDownload(buf, name) {
     URL.revokeObjectURL(a.href);
 }
 
+// v34.15.3 (Ahmed: "sperated the files of the IN and files of PK ... add in
+// the name the date of today"): both exports split into separate files per
+// region (IN / PK), each still capped at 100 rows per file, and every file
+// name carries today's date so re-downloads never clash.
+function _crmToday() {
+    const d = new Date();
+    return d.getFullYear() + '-' + String(d.getMonth() + 1).padStart(2, '0') + '-' + String(d.getDate()).padStart(2, '0');
+}
+
+function _crmRowsByRegion(rows) {
+    const byRegion = {};
+    rows.forEach(r => {
+        const region = String(r.region || '').trim().toUpperCase() || 'NA';
+        (byRegion[region] = byRegion[region] || []).push(r);
+    });
+    return Object.keys(byRegion).sort().map(region => ({ region, rows: byRegion[region] }));
+}
+
 async function crmExportGroup() {
     if (!CRM_ROWS.length) { ToastManager.show('Nothing to export — run Search first.', 'warning'); return; }
     if (!window.ExcelJS) { ToastManager.show('Excel library not loaded.', 'warning'); return; }
-    const dataRows = CRM_ROWS.map(r => [
-        r.group_name || '',
-        _crmNum(r.owner_uid),
-        _crmNum(r.gm1), _crmNum(r.gm2), _crmNum(r.gm3), _crmNum(r.gm4), _crmNum(r.gm5),
-        _crmNum(r.user1), _crmNum(r.user2), _crmNum(r.user3), _crmNum(r.user4), _crmNum(r.user5)
-    ]);
-    // The template caps each file at 100 groups (row-1 instruction) — spill
-    // over into numbered part files when the queue is bigger.
-    const chunks = [];
-    for (let i = 0; i < dataRows.length; i += 100) chunks.push(dataRows.slice(i, i + 100));
-    for (let idx = 0; idx < chunks.length; idx++) {
+    const today = _crmToday();
+    const groups = _crmRowsByRegion(CRM_ROWS);
+    let fileCount = 0;
+    for (const g of groups) {
+        const dataRows = g.rows.map(r => [
+            r.group_name || '',
+            _crmNum(r.owner_uid),
+            _crmNum(r.gm1), _crmNum(r.gm2), _crmNum(r.gm3), _crmNum(r.gm4), _crmNum(r.gm5),
+            _crmNum(r.user1), _crmNum(r.user2), _crmNum(r.user3), _crmNum(r.user4), _crmNum(r.user5)
+        ]);
+        // The template caps each file at 100 groups (row-1 instruction) — spill
+        // over into numbered part files when the region's queue is bigger.
+        const chunks = [];
+        for (let i = 0; i < dataRows.length; i += 100) chunks.push(dataRows.slice(i, i + 100));
+        for (let idx = 0; idx < chunks.length; idx++) {
         const wb = new ExcelJS.Workbook();
         const ws = wb.addWorksheet('Sheet1');
         ws.columns = [{ width: 18 }];  // template column-A width
@@ -16261,31 +16298,48 @@ async function crmExportGroup() {
         });
         chunks[idx].forEach(r => ws.addRow(r));
         const buf = await wb.xlsx.writeBuffer();
-        _crmExcelDownload(buf, chunks.length === 1 ? 'batch_create_groups.xlsx' : `batch_create_groups_${idx + 1}.xlsx`);
+        _crmExcelDownload(buf, chunks.length === 1
+            ? `batch_create_groups_${g.region}_${today}.xlsx`
+            : `batch_create_groups_${g.region}_${today}_${idx + 1}.xlsx`);
+        fileCount++;
+        }
     }
-    ToastManager.show(`⬇ create-group sheet${chunks.length > 1 ? 's' : ''} downloaded — ${CRM_ROWS.length} group${CRM_ROWS.length === 1 ? '' : 's'} across ${chunks.length} file${chunks.length > 1 ? 's' : ''}.`, 'success');
+    ToastManager.show(`⬇ create-group sheet${fileCount > 1 ? 's' : ''} downloaded — ${CRM_ROWS.length} group${CRM_ROWS.length === 1 ? '' : 's'} across ${fileCount} file${fileCount > 1 ? 's' : ''} (separate per region).`, 'success');
 }
 
 async function crmExportBind() {
     if (!CRM_ROWS.length) { ToastManager.show('Nothing to export — run Search first.', 'warning'); return; }
     if (!window.ExcelJS) { ToastManager.show('Excel library not loaded.', 'warning'); return; }
-    const wb = new ExcelJS.Workbook();
-    const ws = wb.addWorksheet('Sheet1');
-    ws.columns = [{ width: 9.69 }, { width: 27.09 }];  // Ahmed's bind template widths
-    const head = ws.getRow(1);
-    head.values = ['ID', 'Manager Email'];
-    head.height = 33;  // his template's header-row height
-    head.eachCell(c => { c.font = { bold: true }; });
-    CRM_ROWS.forEach(r => {
-        const row = ws.addRow([_crmNum(r.manager_id), r.acm_email || '']);
-        if (r.acm_email) {  // blue underlined like his template's sample row
-            row.getCell(2).value = { text: r.acm_email, hyperlink: 'mailto:' + r.acm_email };
-            row.getCell(2).font = { color: { argb: 'FF0000FF' }, underline: true };
+    const today = _crmToday();
+    const groups = _crmRowsByRegion(CRM_ROWS);
+    let fileCount = 0;
+    for (const g of groups) {
+        // Same 100-row cap as the create-group files — spill into parts.
+        const chunks = [];
+        for (let i = 0; i < g.rows.length; i += 100) chunks.push(g.rows.slice(i, i + 100));
+        for (let idx = 0; idx < chunks.length; idx++) {
+        const wb = new ExcelJS.Workbook();
+        const ws = wb.addWorksheet('Sheet1');
+        ws.columns = [{ width: 9.69 }, { width: 27.09 }];  // Ahmed's bind template widths
+        const head = ws.getRow(1);
+        head.values = ['ID', 'Manager Email'];
+        head.height = 33;  // his template's header-row height
+        head.eachCell(c => { c.font = { bold: true }; });
+        chunks[idx].forEach(r => {
+            const row = ws.addRow([_crmNum(r.manager_id), r.acm_email || '']);
+            if (r.acm_email) {  // blue underlined like his template's sample row
+                row.getCell(2).value = { text: r.acm_email, hyperlink: 'mailto:' + r.acm_email };
+                row.getCell(2).font = { color: { argb: 'FF0000FF' }, underline: true };
+            }
+        });
+        const buf = await wb.xlsx.writeBuffer();
+        _crmExcelDownload(buf, chunks.length === 1
+            ? `bind_user_to_acm_${g.region}_${today}.xlsx`
+            : `bind_user_to_acm_${g.region}_${today}_${idx + 1}.xlsx`);
+        fileCount++;
         }
-    });
-    const buf = await wb.xlsx.writeBuffer();
-    _crmExcelDownload(buf, 'bind_user_to_acm.xlsx');
-    ToastManager.show(`⬇ bind-ACM sheet downloaded — ${CRM_ROWS.length} user${CRM_ROWS.length === 1 ? '' : 's'}.`, 'success');
+    }
+    ToastManager.show(`⬇ bind-ACM sheet${fileCount > 1 ? 's' : ''} downloaded — ${CRM_ROWS.length} user${CRM_ROWS.length === 1 ? '' : 's'} across ${fileCount} file${fileCount > 1 ? 's' : ''} (separate per region).`, 'success');
 }
 
 // ─── Phase 10.13: Preview Agent View ───
@@ -31384,7 +31438,7 @@ document.addEventListener('keydown', function(e){
     if(drawer&&drawer.classList.contains('open')) drawer.classList.remove('open');
 });
 
-window.SAM19_BUILD='v34.15.2 archive-snapshot-date-fix 2026-12-29';
+window.SAM19_BUILD='v34.15.3 crm-mark-failed-duplicated-export-region-split 2026-12-29';
 (function(){
 if(window.__sam19)return;window.__sam19=true;
 
