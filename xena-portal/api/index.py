@@ -38,7 +38,7 @@ APP_VERSION = (os.environ.get("VERCEL_GIT_COMMIT_SHA") or os.environ.get("VERCEL
 # 5 seconds WHICH version is actually live ("did the right files get deployed?"
 # needs to never require guessing again). Surfaced by /api/app-version and the
 # frontend version badge; the badge warns when FE and BE tags disagree.
-XENA_BUILD = "v34.15.4 crm-region-chips-colored-buttons 2026-12-29"
+XENA_BUILD = "v34.15.5 sync-new-in-acm-saam 2026-12-30"
 PROMPT_VERSION = "v34.14.9"   # v34.2.0 (plan sec.6): bump on every prompt/tool/model change; logged with each request
 
 BASE_ID           = "C9zFb52m4abhtHsX5LjcBywbnze"
@@ -99,7 +99,7 @@ SUBMITTED_BY_FIELD_NAME = "Submitted By"
 
 PK_ACMS = {"nabeel","hasseb","haseeb","enzo","farooq","mubeen","cruz","ehtisham",
             "usama","sehar ch","hamza malik","zohaib","eagle","leo","berlin"}
-IN_ACMS  = {"holy","vihan","shivam","rudra","ravikant","ansh","rocky","bella"}
+IN_ACMS  = {"holy","vihan","shivam","rudra","ravikant","ansh","rocky","bella","saam"}  # v34.15.5: +saam (new IN ACM); bella/shivam kept so historical tickets keep region inference
 
 CACHE_TTL_REALTIME   = 300    
 CACHE_TTL_HISTORICAL = 3600   
@@ -21369,7 +21369,7 @@ ACM_CANONICAL = {   # resolver: alias (lower) -> canonical Acm Name (from the ro
     "sehar":"Sehar Choudhry","sehar ch":"Sehar Choudhry","sehar choudhry":"Sehar Choudhry",
     "hamza":"Hamza Malik","hamza malik":"Hamza Malik","zohaib":"Zohaib Ahmed","zohaib ahmed":"Zohaib Ahmed",
     "eagle":"Eagle (Adnan)","adnan":"Eagle (Adnan)","holy":"Holy","ritu":"Ritu Pant","ritu pant":"Ritu Pant",
-    "vihan":"Vihan","rudra":"Rudra","ravikant":"Ravikant","ansh":"Ansh",
+    "vihan":"Vihan","rudra":"Rudra","ravikant":"Ravikant","ansh":"Ansh","saam":"Saam",
 }
 # Ahmed Samurai is the PORTAL OWNER / operator -- never an ACM. Hard guard.
 NEVER_ACM = {"ahmed samurai", "ahmed", "samurai", "احمد ساموراي", "احمد", "ساموراي"}
@@ -21395,7 +21395,7 @@ ACM_AR_ALIASES = {
     "سيهار":"Sehar Choudhry","حمزه":"Hamza Malik","حمزه مالك":"Hamza Malik",
     "زهيب":"Zohaib Ahmed","زوهيب":"Zohaib Ahmed","ادنان":"Eagle (Adnan)",
     "هولي":"Holy","ريتو":"Ritu Pant","فيهان":"Vihan","رودرا":"Rudra",
-    "رافيكانت":"Ravikant","رافي":"Ravikant","انش":"Ansh",
+    "رافيكانت":"Ravikant","رافي":"Ravikant","انش":"Ansh","سام":"Saam",
 }
 
 def _resolve_acm(text):
