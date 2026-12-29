@@ -3249,6 +3249,32 @@ option{background:var(--surface);color:var(--text)}
 .rw-code{font-family:ui-monospace,SFMono-Regular,Menlo,monospace;font-weight:700;}
 .rw-empty{padding:26px 14px;text-align:center;color:var(--text-muted);font-size:.85rem;}
 .rw-note{color:var(--text-muted);font-size:.82rem;margin:12px 2px 0;}
+/* v34.15.4 (Ahmed): CRM Group header redesign — per-region chips with live
+   counts + compact colored action buttons. The portal's global
+   .btn{width:100%} stretched these buttons full-row; scope them back to
+   auto so all five sit side by side. */
+#pg-crm-group .rw-head .btn{width:auto;flex:none;}
+#crmExpBind{background:linear-gradient(135deg,#6366f1,#8b5cf6);color:#fff;border:none;box-shadow:0 2px 10px rgba(99,102,241,.35);}
+#crmExpGroup{background:linear-gradient(135deg,#0ea5e9,#2563eb);color:#fff;border:none;box-shadow:0 2px 10px rgba(14,165,233,.35);}
+#crmApply{background:linear-gradient(135deg,#10b981,#059669);color:#fff;border:none;box-shadow:0 2px 10px rgba(16,185,129,.35);}
+#crmApplyFail{background:linear-gradient(135deg,#ef4444,#dc2626);color:#fff;border:none;box-shadow:0 2px 10px rgba(239,68,68,.35);}
+#crmApplyDup{background:linear-gradient(135deg,#f59e0b,#d97706);color:#fff;border:none;box-shadow:0 2px 10px rgba(245,158,11,.35);}
+#pg-crm-group .rw-head .btn:not(:disabled):hover{transform:translateY(-1px);filter:brightness(1.08);}
+#crmExpBind:disabled,#crmExpGroup:disabled,#crmApply:disabled,#crmApplyFail:disabled,#crmApplyDup:disabled{opacity:.45;cursor:not-allowed;}
+.crm-regions{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:10px 18px;border-bottom:1px solid var(--border);}
+.crm-region-chip{display:inline-flex;align-items:center;gap:7px;padding:5px 13px;border-radius:999px;border:1px solid var(--border);color:var(--text);font-size:.78rem;font-weight:700;cursor:pointer;transition:all .2s;user-select:none;background:rgba(255,255,255,.03);}
+.crm-region-chip .cnt{background:rgba(255,255,255,.14);border-radius:999px;padding:1px 8px;font-size:.72rem;font-weight:800;}
+.crm-region-chip:hover{transform:translateY(-1px);}
+.crm-region-chip.active{color:#fff;border-color:transparent;}
+.crm-region-chip.active .cnt{background:rgba(255,255,255,.22);}
+.crm-region-all.active{background:linear-gradient(135deg,#64748b,#475569);}
+.crm-region-pk{border-color:rgba(16,185,129,.5);}
+.crm-region-pk.active{background:linear-gradient(135deg,#10b981,#059669);}
+.crm-region-in{border-color:rgba(245,158,11,.5);}
+.crm-region-in.active{background:linear-gradient(135deg,#f59e0b,#d97706);}
+.crm-region-na.active{background:linear-gradient(135deg,#64748b,#475569);}
+.crm-region-hint{margin-left:auto;color:var(--text-muted);font-size:.72rem;}
+@media (max-width:900px){#pg-crm-group .rw-head .btn{width:100%;}}
 @media (max-width:900px){
     .rw-grid{grid-template-columns:minmax(0,1fr);}
     .rw-head{padding:14px;}
@@ -6545,6 +6571,7 @@ html{background:var(--bg);min-height:100%}
                         <button type="button" class="btn btn-outline rw-apply" id="crmApplyFail" disabled onclick="crmMark('Failed')" title="Write Group status = Failed on the selected tickets">✗ Mark Failed</button>
                         <button type="button" class="btn btn-outline rw-apply" id="crmApplyDup" disabled onclick="crmMark('Duplicated')" title="Write Group status = Duplicated on the selected tickets">⧉ Mark Duplicated</button>
                     </div>
+                    <div class="crm-regions" id="crmRegionStrip" style="display:none"></div>
                     <div class="rw-table-wrap">
                         <table class="rw-table" id="crmTable">
                             <thead><tr>
@@ -16059,6 +16086,7 @@ async function rwMark(key) {
 // /api/crm-groups/mark. Exports are built with ExcelJS and mirror Ahmed's
 // two templates exactly on headers/instructions.
 let CRM_ROWS = [];
+let CRM_REGION_FILTER = null;  // v34.15.4: chip strip filters the visible rows; exports always use ALL rows
 
 async function crmSearch() {
     const btn = document.getElementById('crmSearchBtn');
@@ -16093,12 +16121,40 @@ function _crmCell(v) {
     return `<td title="${escHtml(s)}">${escHtml(s)}</td>`;
 }
 
+function crmRegionKey(r) { return String(r.region || '').trim().toUpperCase() || 'NA'; }
+
+// v34.15.4 (Ahmed): per-region chip strip with live request counts — click a
+// chip to focus the table on that region; "All regions" resets. Exports are
+// unaffected (always every region, separate file per region).
+function crmRenderRegions() {
+    const strip = document.getElementById('crmRegionStrip');
+    if (!strip) return;
+    if (!CRM_ROWS.length) { strip.style.display = 'none'; return; }
+    strip.style.display = '';
+    const counts = {};
+    CRM_ROWS.forEach(r => { const k = crmRegionKey(r); counts[k] = (counts[k] || 0) + 1; });
+    const chip = (key, label, n) => {
+        const active = (CRM_REGION_FILTER || 'ALL') === key;
+        return `<span class="crm-region-chip crm-region-${key.toLowerCase()}${active ? ' active' : ''}" onclick="crmSetRegionFilter('${key}')">${label} <span class="cnt">${n}</span></span>`;
+    };
+    const flag = k => (k === 'PK' ? '🇵🇰 ' : k === 'IN' ? '🇮🇳 ' : '🏳 ');
+    strip.innerHTML = chip('ALL', '🌐 All regions', CRM_ROWS.length)
+        + Object.keys(counts).sort().map(k => chip(k, flag(k) + escHtml(k), counts[k])).join('')
+        + (CRM_REGION_FILTER ? '<span class="crm-region-hint">Viewing one region — exports still cover every region.</span>' : '');
+}
+
+function crmSetRegionFilter(key) {
+    CRM_REGION_FILTER = key === 'ALL' ? null : key;
+    crmRender();
+}
+
 function crmRender() {
     const card = document.getElementById('crmCard');
     const tbody = document.getElementById('crmTbody');
     if (!card || !tbody) return;
     card.style.display = '';
-    tbody.innerHTML = CRM_ROWS.map(r => {
+    const view = CRM_REGION_FILTER ? CRM_ROWS.filter(r => crmRegionKey(r) === CRM_REGION_FILTER) : CRM_ROWS;
+    tbody.innerHTML = view.map(r => {
         const rid = escHtml(r.record_id || '');
         // v34.13.3: senior↔junior chain from Contacts — a Junior ACM shows
         // "↑ <senior>", a senior ACM with juniors shows "↓ <juniors>".
@@ -16112,11 +16168,12 @@ function crmRender() {
         </tr>`;
     }).join('') || `<tr><td colspan="16" class="rw-empty">🎉 Nothing pending here.</td></tr>`;
     const badge = document.getElementById('crmBadge');
-    if (badge) badge.textContent = CRM_ROWS.length;
+    if (badge) badge.textContent = CRM_REGION_FILTER ? `${view.length}/${CRM_ROWS.length}` : CRM_ROWS.length;
     const expG = document.getElementById('crmExpGroup');
     const expB = document.getElementById('crmExpBind');
     if (expG) expG.disabled = CRM_ROWS.length === 0;
     if (expB) expB.disabled = CRM_ROWS.length === 0;
+    crmRenderRegions();
     crmRefreshHead();
 }
 
@@ -16182,6 +16239,7 @@ async function crmMark(result) {
             if (tr && !failedIds.has(tr.dataset.rid)) { tr.remove(); removed++; }
         });
         CRM_ROWS = CRM_ROWS.filter(r => !ids.includes(r.record_id) || failedIds.has(r.record_id));
+        crmRenderRegions();  // v34.15.4: keep chip counts live after removals
         const badge = document.getElementById('crmBadge');
         const left = document.querySelectorAll('#crmTbody tr[data-rid]').length;
         if (badge) badge.textContent = left;
@@ -31438,7 +31496,7 @@ document.addEventListener('keydown', function(e){
     if(drawer&&drawer.classList.contains('open')) drawer.classList.remove('open');
 });
 
-window.SAM19_BUILD='v34.15.3 crm-mark-failed-duplicated-export-region-split 2026-12-29';
+window.SAM19_BUILD='v34.15.4 crm-region-chips-colored-buttons 2026-12-29';
 (function(){
 if(window.__sam19)return;window.__sam19=true;
 
