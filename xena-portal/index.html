@@ -6565,8 +6565,8 @@ html{background:var(--bg);min-height:100%}
                 <div class="card rw-card" id="crmCard" style="display:none">
                     <div class="rw-head">
                         <div class="rw-title">👥 Groups to create <span class="rw-badge" id="crmBadge">0</span></div>
-                        <button type="button" class="btn btn-outline rw-copy" id="crmExpBind" disabled onclick="crmExportBind()" title="Download the bind-ACM upload sheet (ID / Manager Email) for every listed group — separate files per region (IN / PK), max 100 rows per file, today's date in the file name">⬇ Export bind-ACM sheet</button>
-                        <button type="button" class="btn btn-outline rw-copy" id="crmExpGroup" disabled onclick="crmExportGroup()" title="Download the batch-create-groups upload sheet (exact template) — separate files per region (IN / PK), max 100 groups per file, today's date in the file name">⬇ Export create-group sheet</button>
+                        <button type="button" class="btn btn-outline rw-copy" id="crmExpBind" disabled onclick="crmExportBind()" title="Download the bind-ACM upload sheet (ID / Manager Email) — separate files per region (IN / PK), max 100 rows per file, today's date in the file name; when a region chip is selected, only that region is exported">⬇ Export bind-ACM sheet</button>
+                        <button type="button" class="btn btn-outline rw-copy" id="crmExpGroup" disabled onclick="crmExportGroup()" title="Download the batch-create-groups upload sheet (exact template) — separate files per region (IN / PK), max 100 groups per file, today's date in the file name; when a region chip is selected, only that region is exported">⬇ Export create-group sheet</button>
                         <button type="button" class="btn btn-primary rw-apply" id="crmApply" disabled onclick="crmMark('Created')" title="Write Group status = Created on the selected tickets">✓ Mark Created</button>
                         <button type="button" class="btn btn-outline rw-apply" id="crmApplyFail" disabled onclick="crmMark('Failed')" title="Write Group status = Failed on the selected tickets">✗ Mark Failed</button>
                         <button type="button" class="btn btn-outline rw-apply" id="crmApplyDup" disabled onclick="crmMark('Duplicated')" title="Write Group status = Duplicated on the selected tickets">⧉ Mark Duplicated</button>
@@ -16124,8 +16124,9 @@ function _crmCell(v) {
 function crmRegionKey(r) { return String(r.region || '').trim().toUpperCase() || 'NA'; }
 
 // v34.15.4 (Ahmed): per-region chip strip with live request counts — click a
-// chip to focus the table on that region; "All regions" resets. Exports are
-// unaffected (always every region, separate file per region).
+// chip to focus the table on that region; "All regions" resets. v34.15.6:
+// exports now follow the selected chip (All = every region, one region = that
+// region only).
 function crmRenderRegions() {
     const strip = document.getElementById('crmRegionStrip');
     if (!strip) return;
@@ -16140,7 +16141,7 @@ function crmRenderRegions() {
     const flag = k => (k === 'PK' ? '🇵🇰 ' : k === 'IN' ? '🇮🇳 ' : '🏳 ');
     strip.innerHTML = chip('ALL', '🌐 All regions', CRM_ROWS.length)
         + Object.keys(counts).sort().map(k => chip(k, flag(k) + escHtml(k), counts[k])).join('')
-        + (CRM_REGION_FILTER ? '<span class="crm-region-hint">Viewing one region — exports still cover every region.</span>' : '');
+        + (CRM_REGION_FILTER ? '<span class="crm-region-hint">Viewing one region — exports cover this region only.</span>' : '');
 }
 
 function crmSetRegionFilter(key) {
@@ -16317,10 +16318,14 @@ function _crmRowsByRegion(rows) {
 }
 
 async function crmExportGroup() {
-    if (!CRM_ROWS.length) { ToastManager.show('Nothing to export — run Search first.', 'warning'); return; }
+    // v34.15.6 (Ahmed: "when i select region i want to export this region
+    // requests only"): exports follow the region chip — All = every region,
+    // a selected region = that region only.
+    const rows = CRM_REGION_FILTER ? CRM_ROWS.filter(r => crmRegionKey(r) === CRM_REGION_FILTER) : CRM_ROWS;
+    if (!rows.length) { ToastManager.show('Nothing to export — run Search first.', 'warning'); return; }
     if (!window.ExcelJS) { ToastManager.show('Excel library not loaded.', 'warning'); return; }
     const today = _crmToday();
-    const groups = _crmRowsByRegion(CRM_ROWS);
+    const groups = _crmRowsByRegion(rows);
     let fileCount = 0;
     for (const g of groups) {
         const dataRows = g.rows.map(r => [
@@ -16362,14 +16367,16 @@ async function crmExportGroup() {
         fileCount++;
         }
     }
-    ToastManager.show(`⬇ create-group sheet${fileCount > 1 ? 's' : ''} downloaded — ${CRM_ROWS.length} group${CRM_ROWS.length === 1 ? '' : 's'} across ${fileCount} file${fileCount > 1 ? 's' : ''} (separate per region).`, 'success');
+    ToastManager.show(`⬇ create-group sheet${fileCount > 1 ? 's' : ''} downloaded — ${rows.length} group${rows.length === 1 ? '' : 's'} across ${fileCount} file${fileCount > 1 ? 's' : ''} (${CRM_REGION_FILTER ? CRM_REGION_FILTER + ' only' : 'separate per region'}).`, 'success');
 }
 
 async function crmExportBind() {
-    if (!CRM_ROWS.length) { ToastManager.show('Nothing to export — run Search first.', 'warning'); return; }
+    // v34.15.6: same region-filter scope as crmExportGroup.
+    const rows = CRM_REGION_FILTER ? CRM_ROWS.filter(r => crmRegionKey(r) === CRM_REGION_FILTER) : CRM_ROWS;
+    if (!rows.length) { ToastManager.show('Nothing to export — run Search first.', 'warning'); return; }
     if (!window.ExcelJS) { ToastManager.show('Excel library not loaded.', 'warning'); return; }
     const today = _crmToday();
-    const groups = _crmRowsByRegion(CRM_ROWS);
+    const groups = _crmRowsByRegion(rows);
     let fileCount = 0;
     for (const g of groups) {
         // Same 100-row cap as the create-group files — spill into parts.
@@ -16397,7 +16404,7 @@ async function crmExportBind() {
         fileCount++;
         }
     }
-    ToastManager.show(`⬇ bind-ACM sheet${fileCount > 1 ? 's' : ''} downloaded — ${CRM_ROWS.length} user${CRM_ROWS.length === 1 ? '' : 's'} across ${fileCount} file${fileCount > 1 ? 's' : ''} (separate per region).`, 'success');
+    ToastManager.show(`⬇ bind-ACM sheet${fileCount > 1 ? 's' : ''} downloaded — ${rows.length} user${rows.length === 1 ? '' : 's'} across ${fileCount} file${fileCount > 1 ? 's' : ''} (${CRM_REGION_FILTER ? CRM_REGION_FILTER + ' only' : 'separate per region'}).`, 'success');
 }
 
 // ─── Phase 10.13: Preview Agent View ───
@@ -24293,6 +24300,7 @@ const AUDIT_MENTION_ROSTER = [
     { name: 'Vihan',          email: 'vihan@micous.com',       region: 'IN' },
     { name: 'Ansh',           email: 'ansh@micous.com',        region: 'IN' },
     { name: 'Rudra',          email: 'rudra@micous.com',       region: 'IN' },
+    { name: 'Saam',           email: 'saam@micous.com',        region: 'IN' },   // v34.15.6: Ahmed added Saam to Contacts (ACM, IN)
     { name: 'Zohaib Ahmed',   email: 'zohaibahmed@micous.com', region: 'PK' },
     { name: 'Haseeb Malik',   email: 'haseebmalik@micous.com', region: 'PK' },
     { name: 'Farooq',         email: 'farooq@micous.com',      region: 'PK' },
@@ -24358,7 +24366,7 @@ const AUDIT_ACM_ROSTER = {
     'rudra':        { person: 'Rudra',          group: 'IN-Rudra-Audition group' },
     'ravikant':     { person: 'Ravikant',      group: 'IN-Ravikant-Audition group' },
     'ansh':         { person: 'Ansh',           group: 'IN-Ansh-Audition group' },
-    'saam':         { person: '',               group: 'IN-Saam-Audition Group' },   // v34.15.5: new IN ACM; no email/Lark account on record yet -> group autofill only, no @-mention
+    'saam':         { person: 'Saam',           group: 'IN-Saam-Audition Group' },   // v34.15.6: Ahmed added Saam's email to Contacts -> @-mention enabled
 };
 
 // The last values WE auto-filled -- lets a later deduction refresh its own
@@ -31497,7 +31505,7 @@ document.addEventListener('keydown', function(e){
     if(drawer&&drawer.classList.contains('open')) drawer.classList.remove('open');
 });
 
-window.SAM19_BUILD='v34.15.5 sync-new-in-acm-saam 2026-12-30';
+window.SAM19_BUILD='v34.15.6 export-region-filter+saam-mention 2026-12-30';
 (function(){
 if(window.__sam19)return;window.__sam19=true;
 
